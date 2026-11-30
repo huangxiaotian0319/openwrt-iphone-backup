@@ -1,0 +1,24 @@
+#!/bin/sh
+. "$(dirname "$0")/lib.sh"
+command=''
+while [ $# -gt 0 ]; do
+  case "$1" in -u) udid=$2; shift;; list|pair|unpair|validate) command=$1;; esac
+  shift
+done
+case "$command" in
+  list) cat "$W/paired" 2>/dev/null; exit 0;;
+  pair)
+    listed usb "$udid" || { echo "No device found with udid $udid."; exit 1; }
+    load
+    case "$STATE" in
+      trust) echo "ERROR: Please accept the trust dialog on the screen of device $udid, then attempt to pair again."; exit 1;;
+      locked) echo "ERROR: Could not validate with device $udid because a passcode is set. Please enter the passcode on the device and retry."; exit 1;;
+      denied) echo "ERROR: Device $udid said that the user denied the trust dialog."; exit 1;;
+    esac
+    listed paired "$udid" || echo "$udid" >> "$W/paired"
+    echo "SUCCESS: Paired with device $udid";;
+  unpair)
+    listed usb "$udid" || { echo "No device found with udid $udid."; exit 1; }
+    grep -vx "$udid" "$W/paired" > "$W/paired.new"; mv "$W/paired.new" "$W/paired"
+    echo "SUCCESS: Unpaired with device $udid";;
+esac

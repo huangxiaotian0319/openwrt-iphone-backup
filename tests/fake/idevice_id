@@ -1,0 +1,7 @@
+#!/bin/sh
+. "$(dirname "$0")/lib.sh"
+case "${1:-}" in
+  -l) cat "$W/usb" 2>/dev/null;;
+  -n) [ -n "${USBMUXD_SOCKET_ADDRESS:-}" ] && cat "$W/net" 2>/dev/null;;
+esac
+exit 0

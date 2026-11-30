@@ -1,0 +1,18 @@
+{
+	"luci-app-iphone-backup": {
+		"description": "iPhone backup: devices, backups, progress and settings",
+		"read": {
+			"file": {
+				"/opt/iphone-backup/ibackup status": [ "exec" ],
+				"/opt/iphone-backup/ibackup status --fresh": [ "exec" ],
+				"/opt/iphone-backup/ibackup log": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/opt/iphone-backup/ibackup *": [ "exec" ],
+				"/tmp/iphone-backup/password": [ "write" ]
+			}
+		}
+	}
+}

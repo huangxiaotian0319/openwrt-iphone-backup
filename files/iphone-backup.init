@@ -1,0 +1,32 @@
+#!/bin/sh /etc/rc.common
+# Runs before usbmuxd (START=94 in its package):
+# - keeps the pairing records on flash. usbmuxd stores them in /var/lib/lockdown, and /var is RAM on
+#   OpenWrt, so without this every reboot would ask for "Trust this computer" again;
+# - starts netmuxd, which finds paired devices on the local network (Wi-Fi backup), when it is installed.
+START=90
+STOP=10
+USE_PROCD=1
+HOME_DIR=/opt/iphone-backup
+STORE=$HOME_DIR/lockdown
+
+persist() {
+	mkdir -p "$STORE" /var/lib
+	chmod 700 "$STORE"
+	if [ -d /var/lib/lockdown ] && [ ! -L /var/lib/lockdown ]; then
+		# records made before this script ran
+		cp -p /var/lib/lockdown/* "$STORE/" 2>/dev/null
+		rm -rf /var/lib/lockdown
+	fi
+	[ -L /var/lib/lockdown ] || ln -s "$STORE" /var/lib/lockdown
+}
+
+start_service() {
+	persist
+	[ -x "$HOME_DIR/netmuxd" ] || return 0
+	procd_open_instance netmuxd
+	# network devices only, on 127.0.0.1:27015; devices on a cable stay with usbmuxd
+	procd_set_param command "$HOME_DIR/netmuxd" --disable-unix --disable-usb --host 127.0.0.1 --plist-storage /var/lib/lockdown
+	procd_set_param respawn 3600 10 0
+	procd_set_param stderr 1
+	procd_close_instance
+}

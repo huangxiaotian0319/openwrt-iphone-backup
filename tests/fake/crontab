@@ -1,0 +1,6 @@
+#!/bin/sh
+W=${IBACKUP_FAKE:?}
+case "${1:-}" in
+  -l) cat "$W/crontab" 2>/dev/null || { echo 'no crontab for root'; exit 1; };;
+  *) cp "$1" "$W/crontab";;
+esac

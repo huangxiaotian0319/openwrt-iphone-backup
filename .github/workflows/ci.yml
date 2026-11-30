@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell and JSON syntax
+        run: |
+          for f in install.sh uninstall.sh files/iphone-backup.init tests/fake/*; do sh -n "$f"; done
+          for f in luci/menu.json luci/acl.json; do python3 -m json.tool "$f" > /dev/null; done
+      - name: LuCI view parses
+        run: |
+          node -e "new Function('view','fs','ui','poll','E','L', require('fs').readFileSync('luci/iphone-backup.js','utf8').replace(/^'require [a-z]+';\$/gm, ''))"
+      # ucode is OpenWrt's scripting language: run the tests where it lives
+      - name: Tests on an OpenWrt root filesystem
+        run: |
+          docker run --rm -v "$PWD:/src" openwrt/rootfs:x86-64-24.10.0 sh -c '
+            set -e
+            mkdir -p /var/lock /var/run /tmp
+            ucode -e "import * as fs from \"fs\"; import * as uloop from \"uloop\";" 2>/dev/null || { opkg update >/dev/null && opkg install ucode-mod-fs ucode-mod-uloop >/dev/null; }
+            cp -r /src /tmp/work && cd /tmp/work && ucode tests/test.uc'

@@ -1,0 +1,24 @@
+#!/bin/sh
+. "$(dirname "$0")/lib.sh"
+while [ $# -gt 0 ]; do
+  case "$1" in -u) udid=$2; shift;; -n) network=1;; -s) simple=1;; -q) domain=$2; shift;; -k) key=$2; shift;; esac
+  shift
+done
+reachable || { echo "ERROR: Device $udid not found!"; exit 255; }
+load
+if [ "$simple" = 0 ]; then
+  case "$STATE" in
+    trust) echo 'ERROR: Could not connect to lockdownd: Pairing dialog response pending (-19)'; exit 255;;
+    locked) echo 'ERROR: Could not connect to lockdownd: Password protected (-17)'; exit 255;;
+    denied) echo 'ERROR: Could not connect to lockdownd: User denied pairing (-18)'; exit 255;;
+  esac
+  listed paired "$udid" || { echo 'ERROR: Could not connect to lockdownd: Pairing dialog response pending (-19)'; exit 255; }
+fi
+case "$domain" in
+  '')
+    printf 'ActivationState: Activated\nDeviceClass: iPhone\nDeviceName: %s\nProductType: %s\nProductVersion: %s\n' "$NAME" "$PRODUCT" "$IOS"
+    [ "$simple" = 1 ] || printf 'SerialNumber: %s\nUniqueDeviceID: %s\nPasswordProtected: true\nNonVolatileRAM: \n auto-boot: dHJ1ZQ==\n' "$SERIAL" "$udid";;
+  com.apple.mobile.battery) printf 'BatteryCurrentCapacity: %s\nBatteryIsCharging: true\n' "$BATTERY";;
+  com.apple.disk_usage) printf 'TotalDataAvailable: %s\nTotalDataCapacity: %s\nTotalDiskCapacity: %s\n' "$AVAILABLE" "$CAPACITY" "$CAPACITY";;
+  com.apple.mobile.backup) printf 'CloudBackupEnabled: false\nWillEncrypt: %s\n' "$ENCRYPT";;
+esac

@@ -1,0 +1,3 @@
+#!/bin/sh
+# records the notification instead of sending it
+printf '%s\n' "$*" >> "${IBACKUP_FAKE:?}/curl.log"

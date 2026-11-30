@@ -1,0 +1,3 @@
+#!/bin/sh
+# usbmuxd / netmuxd "run" when the world has a file of that name
+[ -f "${IBACKUP_FAKE:?}/$1" ] && echo 4242

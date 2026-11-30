@@ -1,0 +1,85 @@
+#!/bin/sh
+# Prints what the real tool prints (progress bars redrawn with carriage returns) and leaves a backup
+# directory with the same three property lists.
+. "$(dirname "$0")/lib.sh"
+command='' full=0 dir='' switch=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -u) udid=$2; shift;; -n) network=1;; --full) full=1;;
+    backup|encryption) command=$1;; on|off) switch=$1;;
+    *) dir=$1;;
+  esac
+  shift
+done
+reachable || { echo "No device found with udid $udid."; exit 255; }
+load
+mode=$(cat "$W/backup.mode" 2>/dev/null || echo ok)
+echo "$udid $command ${switch:-full=$full} network=$network pw=${BACKUP_PASSWORD:+set}" >> "$W/calls"
+trap 'echo; echo "Abort signal received. Aborting..."; echo "Backup Failed (Error Code -1)."; exit 1' INT TERM
+bar() { printf '\r[%-50s] %3d%% Finished\n' "$(printf '%*s' "$(($1 / 2))" '' | tr ' ' '=')" "$1"; }
+if [ "$command" = encryption ]; then
+  echo 'Started "com.apple.mobilebackup2" service on port 49152.'
+  [ "$mode" = fail ] && { echo 'Could not enable backup encryption (Error Code 207).'; exit 1; }
+  [ "$switch" = on ] && value=true || value=false
+  sed -i "s/^ENCRYPT=.*/ENCRYPT=$value/" "$W/$udid.env"
+  [ "$switch" = on ] && echo 'Backup encryption has been enabled successfully.' || echo 'Backup encryption has been disabled successfully.'
+  exit 0
+fi
+echo "Backup directory is \"$dir\""
+echo 'Started "com.apple.mobilebackup2" service on port 49152.'
+echo 'Negotiated Protocol Version 2.1'
+echo 'Starting backup...'
+[ "$full" = 1 ] && echo 'Enforcing full backup from device.'
+[ "$ENCRYPT" = true ] && echo 'Backup will be encrypted.' || echo 'Backup will be unencrypted.'
+echo 'Requesting backup from device...'
+case "$mode" in
+  passcode) sleep 1; echo 'ErrorCode 208: Device locked (MBErrorDomain/208)'; echo 'Received 0 files from device.'; echo 'Backup Failed (Error Code 208).'; exit 208;;
+  hang) sleep 600 & hung=$!; trap 'kill $hung 2>/dev/null; exit 1' INT TERM; wait $hung; exit 1;;
+esac
+[ -d "$dir/$udid" ] && echo 'Incremental backup mode.' || echo 'Full backup mode.'
+target="$dir/$udid"
+mkdir -p "$target/ab"
+cat > "$target/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Build Version</key>
+	<string>24B91</string>
+	<key>Device Name</key>
+	<string>$(printf '%s' "$NAME" | sed 's/&/\&amp;/g')</string>
+	<key>Display Name</key>
+	<string>$(printf '%s' "$NAME" | sed 's/&/\&amp;/g')</string>
+	<key>Last Backup Date</key>
+	<date>$(date -u +%Y-%m-%dT%H:%M:%SZ)</date>
+	<key>Product Type</key>
+	<string>$PRODUCT</string>
+	<key>Product Version</key>
+	<string>$IOS</string>
+	<key>Serial Number</key>
+	<string>$SERIAL</string>
+	<key>Unique Identifier</key>
+	<string>$udid</string>
+</dict>
+</plist>
+PLIST
+fixtures="$(dirname "$0")/../fixtures"
+cp "$fixtures/status-unfinished.plist" "$target/Status.plist"
+[ "$ENCRYPT" = true ] && cp "$fixtures/manifest-encrypted.plist" "$target/Manifest.plist" || cp "$fixtures/manifest-plain.plist" "$target/Manifest.plist"
+echo 'Receiving files'
+steps=${FAKE_STEPS:-4}
+i=1
+while [ "$i" -le "$steps" ]; do
+  dd if=/dev/zero of="$target/ab/file$i" bs=1024 count=${FAKE_KB:-64} 2>/dev/null
+  printf '\r[%-50s] %3d%% (%d KB/%d KB)' '=====' 50 32 64
+  bar $((i * 100 / (steps + 1)))
+  [ "$mode" = fail ] && [ "$i" = 2 ] && { echo 'ERROR: Could not receive from mobilebackup2 (-4)'; echo "Received $i files from device."; echo 'Backup Failed (Error Code -4).'; exit 252; }
+  [ "${FAKE_DELAY:-0}" = 0 ] || { sleep "$FAKE_DELAY" & wait $!; }   # whole seconds: BusyBox sleep may not take fractions
+  i=$((i + 1))
+done
+echo "Sending '$udid/Status.plist' (189 Bytes)"
+echo 'Moving 3 files'
+cp "$fixtures/status-finished.plist" "$target/Status.plist"
+bar 100
+echo "Received $steps files from device."
+echo 'Backup Successful.'

@@ -1,0 +1,73 @@
+# Builds netmuxd (https://github.com/jkcoxson/netmuxd, LGPL-2.1-only) from its unmodified source for
+# OpenWrt: statically linked against musl and for the baseline CPU of each architecture. The upstream
+# release binaries need glibc and, on x86_64, a CPU with AVX, so they do not run on OpenWrt routers
+# with Celeron or Atom processors. The result is attached to a release of this repository.
+name: netmuxd
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: netmuxd tag to build
+        default: v0.4.4
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            name: netmuxd-x86_64-linux-musl
+          - target: aarch64-unknown-linux-musl
+            name: netmuxd-aarch64-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: jkcoxson/netmuxd
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cross
+        run: cargo install cross --locked --version 0.2.5
+      - name: Build
+        run: cross build --release --locked --no-default-features --target ${{ matrix.target }}
+      - name: Check the binary
+        run: |
+          cp target/${{ matrix.target }}/release/netmuxd ${{ matrix.name }}
+          file ${{ matrix.name }}
+          file ${{ matrix.name }} | grep -q 'statically linked\|static-pie linked'
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            ./${{ matrix.name }} --help | head -5
+            # no AVX instruction in the start-up path of the crypto library (what breaks the upstream build on older CPUs)
+            ! objdump -d --no-show-raw-insn ${{ matrix.name }} | awk '/OPENSSL_cpuid_setup>:$/,/^$/' | grep -E '\sv(mov|pxor|pinsr)'
+          fi
+          sha256sum ${{ matrix.name }} > ${{ matrix.name }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.name }}
+            ${{ matrix.name }}.sha256
+
+  release:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: netmuxd-${{ inputs.tag }}
+        run: |
+          ls -la
+          ls netmuxd-* >/dev/null
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "netmuxd ${{ inputs.tag }} for OpenWrt (musl)" \
+            --notes "Unmodified build of [netmuxd ${{ inputs.tag }}](https://github.com/jkcoxson/netmuxd/tree/${{ inputs.tag }}) (LGPL-2.1-only, source at that link), statically linked against musl for the baseline CPU, built by the netmuxd workflow of this repository. Used for Wi-Fi backups: \`sh install.sh --netmuxd <file>\`."
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber netmuxd-*

@@ -1,0 +1,763 @@
+#!/usr/bin/ucode
+// ibackup: back up iPhones and iPads to an OpenWrt router or NAS with libimobiledevice.
+// One command line for the LuCI page, cron and the terminal. Every command prints JSON.
+//   ibackup status [--fresh]            everything the page shows: setup, devices, job, backups, history
+//   ibackup pair|unpair <udid>          trust dialog on the device / forget the pairing
+//   ibackup backup <udid> [--full]      start a backup in the background
+//   ibackup encryption <udid> on|off    switch backup encryption; the password comes from $BACKUP_PASSWORD
+//                                       or from the file /tmp/iphone-backup/password (removed once read)
+//   ibackup cancel                      stop the running job
+//   ibackup size <udid>                 measure a backup on disk (background)
+//   ibackup delete <udid> --yes         remove a backup from disk
+//   ibackup set key=value ...           change settings (dir, auto, hour, minute, min_interval_hours,
+//                                       bark_url, notify_start, stall_minutes)
+//   ibackup auto                        cron entry: back up every reachable paired device that is due
+//   ibackup log                         the log of the running or the last job
+'use strict';
+import * as fs from 'fs';
+import * as uloop from 'uloop';
+
+const VERSION = '0.1.0';
+const HOME = getenv('IBACKUP_HOME') || '/opt/iphone-backup';
+const RUN = getenv('IBACKUP_RUN') || '/tmp/iphone-backup';
+const SELF = getenv('IBACKUP_SELF') || sourcepath();
+const NET_ADDR = getenv('IBACKUP_NETMUXD') || '127.0.0.1:27015';
+const LOCKDOWN = getenv('IBACKUP_LOCKDOWN') || '/var/lib/lockdown';
+const UDID = /^([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-f]{40})$/;
+const TOOLS = [ 'idevice_id', 'ideviceinfo', 'idevicepair', 'idevicebackup2' ];
+const DEFAULTS = { dir: '', auto: false, hour: 3, minute: 30, min_interval_hours: 20, bark_url: '',
+                   notify_start: true, stall_minutes: 20 };
+const KEEP_LOGS = 10, KEEP_HISTORY = 200;
+const PID = +(fs.readlink('/proc/self') ?? 0);
+// Marketing names for the identifiers ideviceinfo reports; anything else is shown as it is.
+const MODELS = {
+	'iPhone10,1': 'iPhone 8', 'iPhone10,4': 'iPhone 8', 'iPhone10,2': 'iPhone 8 Plus', 'iPhone10,5': 'iPhone 8 Plus',
+	'iPhone10,3': 'iPhone X', 'iPhone10,6': 'iPhone X', 'iPhone11,8': 'iPhone XR', 'iPhone11,2': 'iPhone XS',
+	'iPhone11,4': 'iPhone XS Max', 'iPhone11,6': 'iPhone XS Max', 'iPhone12,1': 'iPhone 11', 'iPhone12,3': 'iPhone 11 Pro',
+	'iPhone12,5': 'iPhone 11 Pro Max', 'iPhone12,8': 'iPhone SE (2nd generation)', 'iPhone13,1': 'iPhone 12 mini',
+	'iPhone13,2': 'iPhone 12', 'iPhone13,3': 'iPhone 12 Pro', 'iPhone13,4': 'iPhone 12 Pro Max', 'iPhone14,4': 'iPhone 13 mini',
+	'iPhone14,5': 'iPhone 13', 'iPhone14,2': 'iPhone 13 Pro', 'iPhone14,3': 'iPhone 13 Pro Max',
+	'iPhone14,6': 'iPhone SE (3rd generation)', 'iPhone14,7': 'iPhone 14', 'iPhone14,8': 'iPhone 14 Plus',
+	'iPhone15,2': 'iPhone 14 Pro', 'iPhone15,3': 'iPhone 14 Pro Max', 'iPhone15,4': 'iPhone 15', 'iPhone15,5': 'iPhone 15 Plus',
+	'iPhone16,1': 'iPhone 15 Pro', 'iPhone16,2': 'iPhone 15 Pro Max', 'iPhone17,3': 'iPhone 16', 'iPhone17,4': 'iPhone 16 Plus',
+	'iPhone17,1': 'iPhone 16 Pro', 'iPhone17,2': 'iPhone 16 Pro Max', 'iPhone17,5': 'iPhone 16e'
+};
+
+// ---------- small helpers ----------
+function shq(s) { return "'" + replace('' + s, /'/g, "'\\''") + "'"; }
+
+// Run a shell command; stdout and stderr together. seconds > 0 kills it after that long
+// (BusyBox on some routers has no timeout applet).
+function sh(cmd, env, seconds) {
+	let prefix = '';
+	for (let k in env)
+		prefix += k + '=' + shq(env[k]) + ' ';
+	let line = prefix + cmd + ' 2>&1';
+	if (seconds)
+		line = '{ ' + line + '; } & c=$!; { trap \'kill $s 2>/dev/null\' TERM; sleep ' + seconds + ' & s=$!; wait $s && kill -TERM $c 2>/dev/null; } >/dev/null 2>&1 & t=$!; wait $c; r=$?; kill $t 2>/dev/null; exit $r';
+	let p = fs.popen(line, 'r');
+	if (!p)
+		return { code: 127, out: '' };
+	let out = p.read('all');
+	return { code: p.close(), out: out ?? '' };
+}
+
+function read_json(path, fallback) {
+	let text = fs.readfile(path);
+	if (text == null)
+		return fallback;
+	try { let v = json(text); return v ?? fallback; } catch (e) { return fallback; }
+}
+
+function write_json(path, value) {
+	let tmp = path + '.tmp';
+	if (fs.writefile(tmp, sprintf('%J\n', value)) == null)
+		return false;
+	fs.chmod(tmp, 0600);
+	return fs.rename(tmp, path) != null;
+}
+
+function out(value) { print(sprintf('%J\n', value)); }
+function fail(message, extra) { out({ ok: false, error: message, ...(extra ?? {}) }); exit(1); }
+function lines(text) { return filter(map(split(text ?? '', /[\r\n]+/), l => trim(l)), l => length(l) > 0); }
+function is_dir(path) { return fs.stat(path)?.type == 'directory'; }
+function alive(pid) { return pid > 0 && fs.stat('/proc/' + pid) != null; }
+function have(tool) { return sh('command -v ' + tool).code == 0; }
+
+function config() {
+	let c = { ...DEFAULTS, ...(read_json(HOME + '/config.json', {})) };
+	c.dir = rtrim(c.dir ?? '', '/');
+	return c;
+}
+
+// ---------- property lists ----------
+function xml_unescape(s) {
+	for (let pair in [ [ /&lt;/g, '<' ], [ /&gt;/g, '>' ], [ /&quot;/g, '"' ], [ /&apos;/g, "'" ], [ /&amp;/g, '&' ] ])
+		s = replace(s, pair[0], pair[1]);
+	return s;
+}
+
+function iso_epoch(s) {
+	let m = match(s ?? '', /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)Z$/);
+	return m ? timegm({ year: +m[1], mon: +m[2], mday: +m[3], hour: +m[4], min: +m[5], sec: +m[6] }) : null;
+}
+
+// A top-level scalar of an XML property list (Info.plist of a backup is written as XML).
+function xml_value(xml, key) {
+	let i = index(xml ?? '', '<key>' + key + '</key>');
+	if (i < 0)
+		return null;
+	let rest = substr(xml, i + length(key) + 11, 600);
+	let m = match(rest, /^\s*<(string|date|integer|real)>([^<]*)<\/[a-z]+>/);
+	if (m)
+		return m[1] == 'integer' ? int(m[2]) : m[1] == 'date' ? iso_epoch(m[2]) : xml_unescape(m[2]);
+	m = match(rest, /^\s*<(true|false)\/>/);
+	return m ? m[1] == 'true' : null;
+}
+
+// Scalars of a binary property list (Status.plist and Manifest.plist are written by the device):
+// the top-level dictionary, and dictionaries one level below it. Data and arrays are skipped.
+function bplist(data) {
+	let n = length(data ?? '');
+	if (n < 40 || substr(data, 0, 8) != 'bplist00')
+		return null;
+	let be = (off, len) => { let v = 0; for (let i = 0; i < len; i++) v = v * 256 + ord(data, off + i); return v; };
+	let t = n - 32, osz = ord(data, t + 6), rsz = ord(data, t + 7);
+	let count = be(t + 8, 8), top = be(t + 16, 8), table = be(t + 24, 8);
+	if (!osz || !rsz || table + count * osz > t)
+		return null;
+	let sized = (off) => {
+		let low = ord(data, off) & 15;
+		if (low != 15)
+			return [ low, off + 1 ];
+		let len = 1 << (ord(data, off + 1) & 15);
+		return [ be(off + 2, len), off + 2 + len ];
+	};
+	let real = (off, len) => {
+		if (len != 8)
+			return null;
+		let hi = be(off, 4), lo = be(off + 4, 4), exp = (hi >> 20) & 0x7ff;
+		let v = 1 + ((hi & 0xfffff) * 4294967296.0 + lo) / 4503599627370496.0;
+		for (let e = exp - 1023; e != 0; e += e > 0 ? -1 : 1)
+			v = e > 0 ? v * 2 : v / 2;
+		return exp == 0 ? 0.0 : (hi >> 31) ? -v : v;
+	};
+	let value;
+	value = (ref, depth) => {
+		if (ref >= count)
+			return null;
+		let off = be(table + ref * osz, osz), marker = ord(data, off), kind = marker >> 4;
+		if (marker == 8 || marker == 9)
+			return marker == 9;
+		if (kind == 1)
+			return be(off + 1, 1 << (marker & 15));
+		if (kind == 2)
+			return real(off + 1, 1 << (marker & 15));
+		if (kind == 3) {
+			let seconds = real(off + 1, 8);
+			return seconds == null ? null : int(seconds) + 978307200;   // counted from 2001-01-01
+		}
+		if (kind == 5) {
+			let s = sized(off);
+			return substr(data, s[1], s[0]);
+		}
+		if (kind == 6) {
+			let s = sized(off), text = '';
+			for (let i = 0; i < s[0]; i++) {
+				let unit = be(s[1] + i * 2, 2);
+				if (unit >= 0xd800 && unit < 0xdc00 && i + 1 < s[0])
+					unit = 0x10000 + ((unit - 0xd800) << 10) + (be(s[1] + (++i) * 2, 2) - 0xdc00);
+				text += uchr(unit);
+			}
+			return text;
+		}
+		if (kind == 13 && depth < 2) {
+			let s = sized(off), dict = {};
+			for (let i = 0; i < s[0]; i++) {
+				let key = value(be(s[1] + i * rsz, rsz), 2);
+				if (type(key) == 'string')
+					dict[key] = value(be(s[1] + (s[0] + i) * rsz, rsz), depth + 1);
+			}
+			return dict;
+		}
+		return null;
+	};
+	let result = value(top, 0);
+	return type(result) == 'object' ? result : null;
+}
+
+// ---------- environment ----------
+function storage(cfg) {
+	if (!cfg.dir)
+		return { dir: '', ok: false, error: '还没有设置备份目录' };
+	if (!is_dir(cfg.dir))
+		return { dir: cfg.dir, ok: false, error: '备份目录不存在：' + cfg.dir };
+	let fields = split(trim(pop(lines(sh('df -k ' + shq(cfg.dir)).out)) ?? ''), /\s+/);
+	if (length(fields) < 6)
+		return { dir: cfg.dir, ok: false, error: '无法读取备份目录所在磁盘的空间' };
+	// A directory on the router's own flash or in RAM is a mistake: backups are tens of gigabytes.
+	let mount = fields[5], small = (+fields[1]) < 8 * 1048576;
+	return { dir: cfg.dir, ok: true, total_kb: +fields[1], used_kb: +fields[2], free_kb: +fields[3], mount: mount,
+	         warning: small ? '备份目录所在分区只有 ' + sprintf('%.1f', fields[1] / 1048576.0) + ' GB，放不下整机备份；请选挂载的硬盘' : null };
+}
+
+function setup() {
+	let missing = filter(TOOLS, t => !have(t));
+	let net = sh('pidof netmuxd').code == 0;
+	let link = fs.readlink(LOCKDOWN);
+	return { tools: !length(missing), missing: missing, usbmuxd: sh('pidof usbmuxd').code == 0,
+	         netmuxd: net, netmuxd_installed: fs.access(HOME + '/netmuxd', 'x') == true,
+	         // /var is RAM on OpenWrt: without the link the pairing is forgotten on every reboot
+	         lockdown_persistent: link != null && index(link, '/tmp') != 0 && index(link, '/var') != 0 };
+}
+
+// ---------- devices ----------
+function mux(via) { return via == 'network' ? { env: { USBMUXD_SOCKET_ADDRESS: NET_ADDR }, flag: ' -n' } : { env: {}, flag: '' }; }
+
+function info_fields(text) {
+	let f = {};
+	for (let line in split(text, '\n')) {
+		let m = match(line, /^([A-Za-z0-9]+): (.*)$/);
+		if (m)
+			f[m[1]] = trim(m[2]);
+	}
+	return f;
+}
+
+function problem(text) {
+	if (match(text, /Pairing dialog response pending|accept the trust dialog|-19\b/))
+		return [ 'trust', '请解锁设备，在弹出的“要信任此电脑吗？”里点“信任”并输入锁屏密码' ];
+	if (match(text, /[Pp]assword protected|passcode is set|-17\b/))
+		return [ 'locked', '设备已锁定：请先解锁屏幕' ];
+	if (match(text, /User denied pairing|-18\b/))
+		return [ 'denied', '设备上点了“不信任”：重新插拔数据线后再试' ];
+	if (match(text, /Invalid HostID|not paired|-21\b/))
+		return [ 'unpaired', '还没有与这台路由器配对：点“配对”' ];
+	return [ 'error', '无法读取设备信息：' + substr(trim(text), 0, 160) ];
+}
+
+function mask(serial) { return serial ? '••••' + substr(serial, -4) : null; }
+
+function query_device(udid, via) {
+	let m = mux(via), base = 'ideviceinfo -u ' + udid + m.flag;
+	let d = { udid: udid, via: via, name: null, product: null, model: null, ios: null, state: 'ready', hint: null, paired: true,
+	          battery: null, charging: null, used_kb: null, capacity_kb: null, encrypt: null, serial: null, checked: time() };
+	let full = sh(base, m.env, 12), f;
+	if (full.code == 0 && index(full.out, 'DeviceName: ') >= 0) {
+		f = info_fields(full.out);
+		d.serial = mask(f.SerialNumber);
+		let battery = info_fields(sh(base + ' -q com.apple.mobile.battery', m.env, 8).out);
+		if (battery.BatteryCurrentCapacity != null) {
+			d.battery = +battery.BatteryCurrentCapacity;
+			d.charging = battery.BatteryIsCharging == 'true';
+		}
+		let disk = info_fields(sh(base + ' -q com.apple.disk_usage', m.env, 8).out);
+		if (disk.TotalDataCapacity != null) {
+			d.capacity_kb = int(disk.TotalDataCapacity / 1024);
+			d.used_kb = int((disk.TotalDataCapacity - (disk.TotalDataAvailable ?? 0)) / 1024);
+		}
+		let backup = info_fields(sh(base + ' -q com.apple.mobile.backup', m.env, 8).out);
+		if (backup.WillEncrypt != null)
+			d.encrypt = backup.WillEncrypt == 'true';
+	}
+	else {
+		let why = problem(full.out);
+		d.state = why[0], d.hint = why[1], d.paired = false;
+		f = info_fields(sh(base + ' -s', m.env, 8).out);   // what a device tells without being trusted
+	}
+	d.name = f.DeviceName ?? null, d.product = f.ProductType ?? null, d.ios = f.ProductVersion ?? null;
+	d.model = MODELS[d.product] ?? d.product;
+	return d;
+}
+
+// Connected devices, USB first; a device seen both ways is used over USB. Answers are cached for
+// half a minute because every query is a round trip to the device.
+function devices(fresh) {
+	let found = {}, order = [];
+	for (let via in [ 'usb', 'network' ]) {
+		if (via == 'network' && sh('pidof netmuxd').code != 0)
+			continue;
+		let m = mux(via), listed = sh('idevice_id ' + (via == 'usb' ? '-l' : '-n'), m.env, 8);
+		for (let udid in lines(listed.out))
+			if (match(udid, UDID) && !found[udid]) {
+				found[udid] = via;
+				push(order, udid);
+			}
+	}
+	let result = [];
+	for (let udid in order) {
+		let cache = RUN + '/device-' + udid + '.json', d = fresh ? null : read_json(cache, null);
+		if (!d || d.via != found[udid] || time() - d.checked > 30 || d.state != 'ready') {
+			d = query_device(udid, found[udid]);
+			write_json(cache, d);
+		}
+		push(result, d);
+	}
+	return result;
+}
+
+// ---------- backups on disk ----------
+function meta_path(cfg, udid) { return cfg.dir + '/.ibackup/' + udid + '.json'; }
+
+function backups(cfg) {
+	let result = [];
+	if (!cfg.dir || !is_dir(cfg.dir))
+		return result;
+	for (let name in sort(fs.lsdir(cfg.dir) ?? [])) {
+		let path = cfg.dir + '/' + name;
+		if (!match(name, UDID) || !is_dir(path))
+			continue;
+		let info = fs.readfile(path + '/Info.plist'), status = bplist(fs.readfile(path + '/Status.plist'));
+		let manifest = fs.stat(path + '/Manifest.plist');
+		if (info == null && !manifest)
+			continue;
+		// Manifest.plist lists every app and can be megabytes: read it only when it changed
+		let meta = read_json(meta_path(cfg, name), {});
+		if (manifest && meta.manifest_mtime != manifest.mtime) {
+			let m = bplist(fs.readfile(path + '/Manifest.plist')) ?? {};
+			meta.manifest_mtime = manifest.mtime, meta.encrypted = m.IsEncrypted ?? null;
+			meta.name = m.Lockdown?.DeviceName ?? meta.name, meta.ios = m.Lockdown?.ProductVersion ?? meta.ios;
+			meta.product = m.Lockdown?.ProductType ?? meta.product;
+			fs.mkdir(cfg.dir + '/.ibackup', 0700);
+			write_json(meta_path(cfg, name), meta);
+		}
+		let product = xml_value(info, 'Product Type') ?? meta.product ?? null;
+		push(result, {
+			udid: name, path: path, name: xml_value(info, 'Device Name') ?? meta.name ?? null, product: product,
+			model: MODELS[product] ?? product, ios: xml_value(info, 'Product Version') ?? meta.ios ?? null,
+			serial: mask(xml_value(info, 'Serial Number')),
+			// Status.plist says whether the device finished the snapshot; Info.plist is written when a backup starts
+			complete: status ? status.SnapshotState == 'finished' : null,
+			last: status?.Date ?? xml_value(info, 'Last Backup Date') ?? manifest?.mtime ?? null,
+			full: status?.IsFullBackup ?? null, encrypted: meta.encrypted ?? null,
+			size_kb: meta.size_kb ?? null, sized_at: meta.sized_at ?? null, last_success: meta.last_success ?? null
+		});
+	}
+	return result;
+}
+
+function measure(cfg, udid) {
+	let kb = +(split(trim(sh('du -sk ' + shq(cfg.dir + '/' + udid)).out), /\s+/)[0]);
+	let meta = read_json(meta_path(cfg, udid), {});
+	meta.size_kb = kb, meta.sized_at = time();
+	fs.mkdir(cfg.dir + '/.ibackup', 0700);
+	write_json(meta_path(cfg, udid), meta);
+	return kb;
+}
+
+// ---------- the job ----------
+function job_file() { return RUN + '/job.json'; }
+
+function current_job() {
+	let job = read_json(job_file(), null);
+	return job && alive(job.runner) ? job : null;
+}
+
+// What the tool printed last: progress bars are redrawn with carriage returns, keep only the newest.
+function log_tail(path, count) {
+	let handle = fs.open(path, 'r');
+	if (!handle)
+		return { text: '', percent: null, last: '' };
+	let size = fs.stat(path)?.size ?? 0;
+	if (size > 16384)
+		handle.seek(size - 16384);
+	let text = handle.read('all') ?? '';
+	handle.close();
+	let percent = null, kept = [];
+	for (let line in lines(text)) {
+		let m = match(line, /\]\s+(\d+)% Finished/);
+		if (m)
+			percent = +m[1];
+		if (match(line, /^\[[= ]*\]/)) {
+			if (length(kept) && match(kept[length(kept) - 1], /^\[[= ]*\]/))
+				kept[length(kept) - 1] = line;
+			else
+				push(kept, line);
+		}
+		else
+			push(kept, line);
+	}
+	let plain = filter(kept, l => !match(l, /^\[[= ]*\]/));
+	return { text: join('\n', slice(kept, -count)), percent: percent, last: length(plain) ? plain[length(plain) - 1] : '' };
+}
+
+function job_view(job) {
+	let tail = log_tail(job.log, 12), elapsed = time() - job.started, samples = job.samples ?? [];
+	let view = { kind: job.kind, udid: job.udid, name: job.name, via: job.via, full: job.full, started: job.started, elapsed: elapsed,
+	             percent: tail.percent, log: tail.text, written_kb: null, speed_kbps: null, eta_seconds: null, hint: null, phase: null };
+	if (length(samples)) {
+		let newest = samples[length(samples) - 1], oldest = samples[0];
+		view.written_kb = max(0, newest[1] - job.used_start_kb);
+		if (newest[0] > oldest[0])
+			view.speed_kbps = max(0, int((newest[1] - oldest[1]) / (newest[0] - oldest[0])));
+	}
+	if (job.kind != 'backup')
+		view.phase = '等待设备确认', view.hint = '请在设备上输入锁屏密码确认';
+	else if (tail.percent == null && match(tail.last, /Requesting backup|Starting backup|Negotiated|Started|Backup directory|^$/))
+		view.phase = '等待设备开始', view.hint = '如果设备上弹出了密码输入框，请解锁并输入锁屏密码，备份才会开始';
+	else if (match(tail.last, /Moving|Removing|Sending/))
+		view.phase = '整理文件';
+	else
+		view.phase = '接收文件';
+	if (tail.percent >= 3 && tail.percent < 100 && elapsed > 30)
+		view.eta_seconds = int(elapsed * (100 - tail.percent) / tail.percent);
+	return view;
+}
+
+function bark(cfg, title, body) {
+	if (!match(cfg.bark_url ?? '', /^https?:\/\/[A-Za-z0-9._:\/-]+$/))
+		return;
+	let payload = sprintf('%J', { title: title, body: body, group: 'iPhone 备份' });
+	sh('curl -m 10 -s -o /dev/null -X POST -H ' + shq('Content-Type: application/json') + ' -d ' + shq(payload) + ' ' + shq(cfg.bark_url), null, 15);
+}
+
+function duration_text(seconds) {
+	return seconds >= 3600 ? sprintf('%d 小时 %d 分', seconds / 3600, (seconds % 3600) / 60) : seconds >= 60 ? sprintf('%d 分 %d 秒', seconds / 60, seconds % 60) : seconds + ' 秒';
+}
+
+function size_text(kb) { return kb >= 1048576 ? sprintf('%.1f GB', kb / 1048576.0) : sprintf('%.0f MB', kb / 1024.0); }
+
+function used_kb(cfg) { return storage(cfg).used_kb ?? 0; }
+
+function failure_reason(log) {
+	let text = fs.readfile(log) ?? '', found = null, verdict = null;
+	for (let line in lines(text)) {
+		if (match(line, /ERROR|Could not|No device found/))
+			found = line;
+		else if (match(line, /Backup Failed|error code/i))
+			verdict = line;
+	}
+	found = found ?? verdict;
+	if (match(text, /Error Code 208|[Pp]assword protected|passcode/))
+		return '设备没有确认：需要在设备上解锁并输入锁屏密码';
+	if (match(text, /No device found/))
+		return '找不到设备：数据线或 Wi-Fi 连接已断开';
+	if (match(text, /Error Code 105|No space left|ENOSPC/))
+		return '空间不足';
+	return found ? substr(found, 0, 200) : '工具没有报告原因，见日志';
+}
+
+// Runs one job to its end in this process. Returns the history entry.
+function run_job(cfg, device, kind, full) {
+	let udid = device.udid, m = mux(device.via), stamp = time();
+	fs.mkdir(RUN, 0700);
+	fs.mkdir(cfg.dir + '/.ibackup', 0700);
+	fs.mkdir(cfg.dir + '/.ibackup/logs', 0700);
+	let log = RUN + '/job.log', pidfile = RUN + '/job.pid';
+	fs.unlink(RUN + '/cancel');
+	fs.writefile(log, '');
+	fs.writefile(RUN + '/started', '' + stamp);
+	let job = { kind: kind, udid: udid, name: device.name, via: device.via, full: !!full, started: stamp, runner: PID, log: log,
+	            used_start_kb: used_kb(cfg), samples: [] };
+	write_json(job_file(), job);
+	let command = kind == 'backup' ? 'backup' + (full ? ' --full' : '') + ' ' + shq(cfg.dir)
+	            : 'encryption ' + (kind == 'encrypt-on' ? 'on' : 'off') + ' ' + shq(cfg.dir);
+	if (kind == 'backup' && cfg.notify_start)
+		bark(cfg, '开始备份 ' + (device.name ?? udid), '如果设备上弹出密码输入框，请输入锁屏密码，备份才会开始。');
+	let env = { ...(type(getenv()) == 'object' ? getenv() : { PATH: getenv('PATH') ?? '/usr/sbin:/usr/bin:/sbin:/bin' }), ...m.env };
+	// The backup password reaches the tool in its environment only: never on a command line, never in a log.
+	// The LuCI page cannot set environment variables, it leaves the password in a file that is removed here.
+	if (kind != 'backup' && !length(env.BACKUP_PASSWORD ?? '')) {
+		env.BACKUP_PASSWORD = rtrim(fs.readfile(RUN + '/password') ?? '', '\r\n');
+		fs.unlink(RUN + '/password');
+	}
+	let state = { code: null, stalled: false, last_size: -1, last_change: time() };
+	let child = uloop.process('/bin/sh', [ '-c', 'echo $$ > ' + shq(pidfile) + '; exec idevicebackup2 -u ' + udid + m.flag + ' ' + command + ' > ' + shq(log) + ' 2>&1' ], env,
+		(code) => { state.code = code; uloop.end(); });
+	let tick;
+	tick = () => {
+		let size = fs.stat(log)?.size ?? 0, used = used_kb(cfg), now = time();
+		if (size != state.last_size || used != job.samples[length(job.samples) - 1]?.[1])
+			state.last_size = size, state.last_change = now;
+		push(job.samples, [ now, used ]);
+		job.samples = slice(job.samples, -13);   // about a minute
+		write_json(job_file(), job);
+		// nothing printed and nothing written for a long time: the device is gone or nobody confirmed
+		if (now - state.last_change > (+getenv('IBACKUP_STALL_SECONDS') || cfg.stall_minutes * 60) && !state.stalled) {
+			state.stalled = true;
+			system([ 'kill', '-TERM', '' + child.pid() ]);
+		}
+		uloop.timer(5000, tick);
+	};
+	uloop.timer(2000, tick);
+	uloop.run();
+	let text = fs.readfile(log) ?? '', cancelled = fs.stat(RUN + '/cancel') != null;
+	let good = kind == 'backup' ? index(text, 'Backup Successful') >= 0 : (state.code == 0 && match(text, /successfully/) != null);
+	let entry = { time: stamp, kind: kind, udid: udid, name: device.name, via: device.via, full: !!full, seconds: time() - stamp,
+	              result: good ? 'success' : cancelled ? 'cancelled' : state.stalled ? 'stalled' : 'failed', error: null, written_kb: null, size_kb: null };
+	if (!good)
+		entry.error = cancelled ? '已手动取消' : state.stalled ? sprintf('%d 分钟没有任何进展，已停止（设备离开了，或没有在设备上确认）', cfg.stall_minutes) : failure_reason(log);
+	if (kind == 'backup') {
+		entry.written_kb = max(0, used_kb(cfg) - job.used_start_kb);
+		if (good) {
+			entry.size_kb = measure(cfg, udid);
+			let meta = read_json(meta_path(cfg, udid), {});
+			meta.last_success = time(), meta.name = device.name, meta.ios = device.ios, meta.product = device.product;
+			write_json(meta_path(cfg, udid), meta);
+		}
+	}
+	// keep the log with the backups, newest ten per device
+	let logs = cfg.dir + '/.ibackup/logs';
+	fs.writefile(sprintf('%s/%s-%d.log', logs, udid, stamp), text);
+	let old = sort(filter(fs.lsdir(logs) ?? [], n => index(n, udid + '-') == 0));
+	for (let name in slice(old, 0, max(0, length(old) - KEEP_LOGS)))
+		fs.unlink(logs + '/' + name);
+	fs.writefile(RUN + '/last.log', text);
+	let history = slice(filter(split(fs.readfile(HOME + '/history.jsonl') ?? '', '\n'), length), -(KEEP_HISTORY - 1));
+	push(history, sprintf('%J', entry));
+	fs.writefile(HOME + '/history.jsonl', join('\n', history) + '\n');
+	fs.unlink(job_file());
+	fs.unlink(pidfile);
+	fs.unlink(RUN + '/cancel');
+	fs.unlink(RUN + '/device-' + udid + '.json');
+	let label = { 'backup': '备份', 'encrypt-on': '开启备份加密', 'encrypt-off': '关闭备份加密' }[kind];
+	if (good && kind == 'backup')
+		bark(cfg, label + '完成 ' + (device.name ?? udid), sprintf('用时 %s，本次写入 %s，备份共 %s。', duration_text(entry.seconds), size_text(entry.written_kb), size_text(entry.size_kb)));
+	else if (!good && !cancelled)
+		bark(cfg, label + '失败 ' + (device.name ?? udid), entry.error);
+	return entry;
+}
+
+function history(count) {
+	let entries = [];
+	for (let line in slice(filter(split(fs.readfile(HOME + '/history.jsonl') ?? '', '\n'), length), -count))
+		try { push(entries, json(line)); } catch (e) { }
+	return reverse(entries);
+}
+
+// ---------- commands ----------
+function need_udid(value) {
+	if (!match(value ?? '', UDID))
+		fail('设备标识不正确');
+	return value;
+}
+
+function find_device(udid) {
+	let d = filter(devices(true), d => d.udid == udid)[0];
+	if (!d)
+		fail('设备没有连接：请用数据线接到路由器，或确认它和路由器在同一个 Wi-Fi 下');
+	return d;
+}
+
+function ready_for_job(cfg) {
+	let s = setup(), store = storage(cfg);
+	if (!s.tools)
+		fail('缺少工具：' + join('、', s.missing) + '（安装 libimobiledevice-utils）');
+	if (!store.ok)
+		fail(store.error);
+	if (current_job())
+		fail('已有任务在运行，请等它结束或先取消');
+	return store;
+}
+
+// Start `ibackup <args>` detached from the caller (LuCI's request ends, the job goes on).
+function detach(args) {
+	fs.mkdir(RUN, 0700);
+	fs.unlink(RUN + '/started');
+	let quoted = join(' ', map(args, shq));
+	system('start-stop-daemon -S -b -x ' + shq(SELF) + ' -- ' + quoted + ' >/dev/null 2>&1');
+}
+
+// The worker leaves a mark when it begins; a short job may be over before anyone looks at it.
+function wait_for_job() {
+	for (let i = 0; i < 60; i++) {
+		if (fs.stat(RUN + '/started') != null)
+			return true;
+		sleep(100);
+	}
+	return false;
+}
+
+const commands = {
+	status: (args) => {
+		let cfg = config(), job = current_job(), listed = backups(cfg), connected = devices(index(args, '--fresh') >= 0);
+		let paired = filter(lines(sh('idevicepair list', null, 8).out), u => match(u, UDID) != null);
+		for (let b in listed)
+			b.connected = length(filter(connected, d => d.udid == b.udid)) > 0;
+		for (let d in connected) {
+			let b = filter(listed, b => b.udid == d.udid)[0];
+			d.last_success = b?.last_success ?? null, d.has_backup = b != null;
+		}
+		out({ ok: true, version: VERSION, time: time(), setup: setup(), config: cfg, storage: storage(cfg), devices: connected,
+		      paired: paired, job: job ? job_view(job) : null, backups: listed, history: history(20) });
+	},
+
+	pair: (args) => {
+		let udid = need_udid(args[0]), r = sh('idevicepair -u ' + udid + ' pair', null, 30), why = problem(r.out);
+		fs.unlink(RUN + '/device-' + udid + '.json');
+		if (r.code == 0 && index(r.out, 'SUCCESS') >= 0)
+			out({ ok: true, message: '配对成功。以后这台设备接上数据线就能直接备份。' });
+		else
+			fail(why[0] == 'error' ? '配对失败：' + substr(trim(r.out), 0, 200) : why[1], { state: why[0] });
+	},
+
+	unpair: (args) => {
+		let udid = need_udid(args[0]), r = sh('idevicepair -u ' + udid + ' unpair', null, 20);
+		fs.unlink(RUN + '/device-' + udid + '.json');
+		// the record of a device that is not connected can only be removed from the store
+		if (r.code != 0 && fs.unlink(LOCKDOWN + '/' + udid + '.plist') == null)
+			fail('取消配对失败：' + substr(trim(r.out), 0, 200));
+		out({ ok: true, message: '已取消配对' });
+	},
+
+	backup: (args) => {
+		let udid = need_udid(args[0]), cfg = config(), store = ready_for_job(cfg), d = find_device(udid);
+		if (d.state != 'ready')
+			fail(d.hint);
+		let existing = is_dir(cfg.dir + '/' + udid);
+		// a first backup needs about as much room as the device uses
+		if (!existing && d.used_kb != null && store.free_kb < d.used_kb)
+			fail(sprintf('空间可能不够：设备已用 %s，备份目录所在磁盘只剩 %s', size_text(d.used_kb), size_text(store.free_kb)));
+		if (store.free_kb < 1048576)
+			fail('备份目录所在磁盘剩余空间不足 1 GB');
+		detach([ 'run', 'backup', udid, index(args, '--full') >= 0 ? '--full' : '--incremental' ]);
+		out(wait_for_job() ? { ok: true, message: '备份已开始' } : { ok: false, error: '任务没有启动，见 ' + RUN + '/last.log' });
+	},
+
+	encryption: (args) => {
+		let udid = need_udid(args[0]), on = args[1] == 'on', cfg = config();
+		if (args[1] != 'on' && args[1] != 'off')
+			fail('用法：ibackup encryption <udid> on|off，密码放在环境变量 BACKUP_PASSWORD 里');
+		let refuse = (message) => { fs.unlink(RUN + '/password'); fail(message); };
+		if (!length(getenv('BACKUP_PASSWORD') ?? '') && !length(trim(fs.readfile(RUN + '/password') ?? '')))
+			refuse('需要备份密码（环境变量 BACKUP_PASSWORD）');
+		if (!setup().tools || !storage(cfg).ok || current_job())
+			refuse(current_job() ? '已有任务在运行，请等它结束或先取消' : '工具或备份目录不可用');
+		let d = filter(devices(true), d => d.udid == udid)[0];
+		if (!d || d.state != 'ready')
+			refuse(d ? d.hint : '设备没有连接');
+		detach([ 'run', on ? 'encrypt-on' : 'encrypt-off', udid ]);
+		out(wait_for_job() ? { ok: true, message: '已发送到设备，请在设备上输入锁屏密码确认' } : { ok: false, error: '任务没有启动' });
+	},
+
+	// internal: the detached worker
+	run: (args) => {
+		let kind = args[0], udid = need_udid(args[1]), cfg = config();
+		if (index([ 'backup', 'encrypt-on', 'encrypt-off' ], kind) < 0 || current_job() || !storage(cfg).ok)
+			exit(1);
+		let d = filter(devices(true), d => d.udid == udid)[0];
+		if (!d || d.state != 'ready')
+			exit(1);
+		uloop.init();
+		let entry = run_job(cfg, d, kind, args[2] == '--full');
+		exit(entry.result == 'success' ? 0 : 1);
+	},
+
+	cancel: () => {
+		let job = current_job(), pid = +(fs.readfile(RUN + '/job.pid') ?? 0);
+		if (!job)
+			fail('没有正在运行的任务');
+		fs.writefile(RUN + '/cancel', '1');
+		// idevicebackup2 finishes the file it is writing on SIGINT; what was received stays and is reused next time
+		if (alive(pid))
+			system([ 'kill', '-INT', '' + pid ]);
+		out({ ok: true, message: '正在停止；已经传完的文件会保留，下次从这里继续' });
+	},
+
+	size: (args) => {
+		let udid = need_udid(args[0]), cfg = config();
+		if (!is_dir(cfg.dir + '/' + udid))
+			fail('没有这台设备的备份');
+		if (index(args, '--now') >= 0)
+			out({ ok: true, size_kb: measure(cfg, udid) });
+		else {
+			detach([ 'size', udid, '--now' ]);
+			out({ ok: true, message: '正在统计，大的备份需要一两分钟' });
+		}
+	},
+
+	'delete': (args) => {
+		let udid = need_udid(args[0]), cfg = config(), path = cfg.dir + '/' + udid, job = current_job();
+		if (index(args, '--yes') < 0)
+			fail('删除备份无法恢复：加上 --yes 确认');
+		if (job?.udid == udid)
+			fail('这台设备正在备份，先取消任务');
+		// only ever remove a directory that is a backup: named like a device, directly under the backup directory
+		if (!cfg.dir || !is_dir(path) || (fs.stat(path + '/Info.plist') == null && fs.stat(path + '/Manifest.plist') == null && fs.stat(path + '/Status.plist') == null))
+			fail('没有这台设备的备份');
+		if (system([ 'rm', '-rf', '--', path ]) != 0)
+			fail('删除失败');
+		fs.unlink(meta_path(cfg, udid));
+		out({ ok: true, message: '已删除备份' });
+	},
+
+	set: (args) => {
+		let cfg = read_json(HOME + '/config.json', {});
+		for (let pair in args) {
+			let i = index(pair, '='), key = substr(pair, 0, i), value = substr(pair, i + 1);
+			if (i < 1 || !exists(DEFAULTS, key))
+				fail('未知设置：' + pair);
+			if (key == 'dir') {
+				value = rtrim(value, '/');
+				if (!match(value, /^\/[A-Za-z0-9._\/ -]+$/) || index(value, '..') >= 0)
+					fail('备份目录必须是绝对路径，只能包含字母、数字、空格和 . _ -');
+				if (!is_dir(value) && system([ 'mkdir', '-p', '--', value ]) != 0)
+					fail('无法创建目录：' + value);
+				fs.chmod(value, 0700);
+			}
+			else if (key == 'bark_url') {
+				if (length(value) && !match(value, /^https?:\/\/[A-Za-z0-9._:\/-]+$/))
+					fail('Bark 地址应形如 https://api.day.app/你的Key');
+			}
+			else if (type(DEFAULTS[key]) == 'bool') {
+				if (value != 'true' && value != 'false')
+					fail(key + ' 只能是 true 或 false');
+				value = value == 'true';
+			}
+			else {
+				let limits = { hour: [ 0, 23 ], minute: [ 0, 59 ], min_interval_hours: [ 1, 720 ], stall_minutes: [ 5, 240 ] }[key];
+				if (!match(value, /^\d+$/) || +value < limits[0] || +value > limits[1])
+					fail(sprintf('%s 应在 %d 到 %d 之间', key, limits[0], limits[1]));
+				value = +value;
+			}
+			cfg[key] = value;
+		}
+		fs.mkdir(HOME, 0700);
+		if (!write_json(HOME + '/config.json', cfg))
+			fail('无法写入设置');
+		// the schedule lives in root's crontab, one line marked with the name of this tool
+		let merged = { ...DEFAULTS, ...cfg };
+		let kept = filter(split(sh('crontab -l').out, '\n'), l => length(trim(l)) && index(l, '# iphone-backup') < 0 && index(l, 'no crontab for') < 0);
+		if (merged.auto)
+			push(kept, sprintf('%d %d * * * %s auto >/dev/null 2>&1 # iphone-backup', merged.minute, merged.hour, SELF));
+		let tmp = RUN + '/crontab.new';
+		fs.mkdir(RUN, 0700);
+		fs.writefile(tmp, join('\n', kept) + '\n');
+		let installed = sh('crontab ' + shq(tmp));
+		fs.unlink(tmp);
+		if (installed.code != 0)
+			fail('设置已保存，但定时任务没有更新：' + trim(installed.out));
+		out({ ok: true, config: config() });
+	},
+
+	auto: () => {
+		let cfg = config(), done = [];
+		if (!setup().tools || !storage(cfg).ok || current_job())
+			exit(0);
+		uloop.init();
+		for (let d in devices(true)) {
+			if (d.state != 'ready')
+				continue;
+			let last = read_json(meta_path(cfg, d.udid), {}).last_success ?? 0;
+			if (time() - last < cfg.min_interval_hours * 3600)
+				continue;
+			push(done, run_job(cfg, d, 'backup', false));
+		}
+		out({ ok: true, ran: done });
+	},
+
+	log: () => {
+		let job = current_job();
+		print(fs.readfile(job ? job.log : RUN + '/last.log') ?? '');
+	},
+
+	version: () => out({ ok: true, version: VERSION })
+};
+
+fs.mkdir(RUN, 0700);
+let name = shift(ARGV) ?? 'status';
+if (!commands[name]) {
+	warn('usage: ibackup status|pair|unpair|backup|encryption|cancel|size|delete|set|auto|log|version\n');
+	exit(2);
+}
+commands[name](ARGV);

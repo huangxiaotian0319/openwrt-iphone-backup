@@ -17,7 +17,7 @@
 import * as fs from 'fs';
 import * as uloop from 'uloop';
 
-const VERSION = '0.1.1';
+const VERSION = '0.1.2';
 const HOME = getenv('IBACKUP_HOME') || '/opt/iphone-backup';
 const RUN = getenv('IBACKUP_RUN') || '/tmp/iphone-backup';
 const SELF = getenv('IBACKUP_SELF') || sourcepath();
@@ -255,7 +255,9 @@ function query_device(udid, via) {
 		let disk = info_fields(sh(base + ' -q com.apple.disk_usage', m.env, 8).out);
 		if (disk.TotalDataCapacity != null) {
 			d.capacity_kb = int(disk.TotalDataCapacity / 1024);
-			d.used_kb = int((disk.TotalDataCapacity - (disk.TotalDataAvailable ?? 0)) / 1024);
+			// AmountDataAvailable is the free space the device itself shows; on a real iPhone TotalDataAvailable
+			// was ten times larger than that
+			d.used_kb = int((disk.TotalDataCapacity - (disk.AmountDataAvailable ?? disk.TotalDataAvailable ?? 0)) / 1024);
 		}
 		let backup = info_fields(sh(base + ' -q com.apple.mobile.backup', m.env, 8).out);
 		if (backup.WillEncrypt != null)
@@ -431,6 +433,9 @@ function failure_reason(log) {
 			verdict = line;
 	}
 	found = found ?? verdict;
+	// what the device said last decides; it passes the passcode prompt before it measures the backup
+	if (match(text, /Error Code 105|ErrorCode 105|No space left|ENOSPC/))
+		return '设备计算后认为备份盘空间不够（它先统计要备份的数据，再和备份盘的剩余空间比较）：清理备份盘、减少设备上的数据，或换更大的盘';
 	if (match(text, /protocol version exchange/))
 		return '设备拒绝开始备份（上一次备份刚被中断时常见）：等一两分钟再试，仍不行就重启设备';
 	if (match(text, /Waiting for passcode/))
@@ -439,8 +444,6 @@ function failure_reason(log) {
 		return '设备没有确认：需要在设备上解锁并输入锁屏密码';
 	if (match(text, /No device found/))
 		return '找不到设备：数据线或 Wi-Fi 连接已断开';
-	if (match(text, /Error Code 105|No space left|ENOSPC/))
-		return '空间不足';
 	return found ? substr(found, 0, 200) : '工具没有报告原因，见日志';
 }
 
@@ -613,8 +616,8 @@ const commands = {
 			fail(d.hint);
 		let existing = is_dir(cfg.dir + '/' + udid);
 		// a first backup needs about as much room as the device uses
-		if (!existing && d.used_kb != null && store.free_kb < d.used_kb)
-			fail(sprintf('空间可能不够：设备已用 %s，备份目录所在磁盘只剩 %s', size_text(d.used_kb), size_text(store.free_kb)));
+		if (!existing && d.used_kb != null && store.free_kb < d.used_kb && index(args, '--force') < 0)
+			fail(sprintf('空间可能不够：设备已用 %s，备份目录所在磁盘只剩 %s（应用本身不进备份，实际会小一些；确定要试可在命令行加 --force）', size_text(d.used_kb), size_text(store.free_kb)));
 		if (store.free_kb < 1048576)
 			fail('备份目录所在磁盘剩余空间不足 1 GB');
 		detach([ 'run', 'backup', udid, index(args, '--full') >= 0 ? '--full' : '--incremental' ]);

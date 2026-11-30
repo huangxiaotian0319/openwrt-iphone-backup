@@ -90,6 +90,7 @@ check(index(sprintf('%J', s), 'F2LXK0FAKE01') < 0, 'the full serial number is ne
 print('Backup:\n');
 r = cli([ 'backup', A ]);
 check(r.code == 1 && index(r.json.error, '空间可能不够') == 0 && fs.stat(DIR + '/' + A) == null, 'a first backup is refused when the device holds more than the disk has free');
+check(index(r.json.error, '93.1 GB') > 0, 'the space a device uses is taken from the free space it shows, not from TotalDataAvailable', r.json);
 device(A, { NAME: 'Tom & Jerry’s iPhone', PRODUCT: 'iPhone16,1', IOS: '18.1.1', SERIAL: 'F2LXK0FAKE01', STATE: 'ready', ENCRYPT: 'false', BATTERY: '77', CAPACITY: '64000000000', AVAILABLE: '63900000000' });
 r = cli([ 'backup', A ], { FAKE_STEPS: '8', FAKE_DELAY: '1' });
 check(r.json.ok, 'backup starts in the background');
@@ -125,6 +126,10 @@ s = status();
 check(s.job && s.job.phase == '等待设备开始' && index(s.job.hint, '锁屏密码') > 0, 'while the device has not confirmed, the page says to enter the passcode');
 wait_idle(20);
 check(index(status().history[0].error, '锁屏密码') > 0, 'an unconfirmed backup fails with that explanation');
+fs.writefile(W + '/backup.mode', 'nospace');
+cli([ 'backup', A ]);
+wait_idle(20);
+check(index(status().history[0].error, '备份盘空间不够') > 0, 'a backup the device refuses for lack of space says so, even though the passcode prompt came first', status().history[0]);
 fs.writefile(W + '/backup.mode', 'hang');
 cli([ 'backup', A ], { IBACKUP_STALL_SECONDS: '3' });
 check(wait_idle(30), 'a job without any progress is stopped');

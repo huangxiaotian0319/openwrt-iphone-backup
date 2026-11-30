@@ -34,6 +34,7 @@ echo 'Starting backup...'
 echo 'Requesting backup from device...'
 case "$mode" in
   passcode) sleep 1; echo 'ErrorCode 208: Device locked (MBErrorDomain/208)'; echo 'Received 0 files from device.'; echo 'Backup Failed (Error Code 208).'; exit 208;;
+  nospace) echo 'Full backup mode.'; echo '*** Waiting for passcode to be entered on the device ***'; echo 'ErrorCode 105: Insufficient free disk space on drive to back up (MBErrorDomain/105)'; echo 'Received 0 files from device.'; echo 'Backup Failed (Error Code 105).'; exit 105;;
   hang) sleep 600 & hung=$!; trap 'kill $hung 2>/dev/null; exit 1' INT TERM; wait $hung; exit 1;;
 esac
 [ -d "$dir/$udid" ] && echo 'Incremental backup mode.' || echo 'Full backup mode.'

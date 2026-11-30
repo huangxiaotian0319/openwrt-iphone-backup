@@ -19,6 +19,7 @@ case "$domain" in
     printf 'ActivationState: Activated\nDeviceClass: iPhone\nDeviceName: %s\nProductType: %s\nProductVersion: %s\n' "$NAME" "$PRODUCT" "$IOS"
     [ "$simple" = 1 ] || printf 'SerialNumber: %s\nUniqueDeviceID: %s\nPasswordProtected: true\nNonVolatileRAM: \n auto-boot: dHJ1ZQ==\n' "$SERIAL" "$udid";;
   com.apple.mobile.battery) printf 'BatteryCurrentCapacity: %s\nBatteryIsCharging: true\n' "$BATTERY";;
-  com.apple.disk_usage) printf 'TotalDataAvailable: %s\nTotalDataCapacity: %s\nTotalDiskCapacity: %s\n' "$AVAILABLE" "$CAPACITY" "$CAPACITY";;
+  # like a real iPhone: TotalDataAvailable is far larger than the free space the device shows (AmountDataAvailable)
+  com.apple.disk_usage) printf 'AmountDataAvailable: %s\nTotalDataAvailable: %s\nTotalDataCapacity: %s\nTotalDiskCapacity: %s\n' "$AVAILABLE" "$((CAPACITY - 1000000))" "$CAPACITY" "$CAPACITY";;
   com.apple.mobile.backup) printf 'CloudBackupEnabled: false\nWillEncrypt: %s\n' "$ENCRYPT";;
 esac

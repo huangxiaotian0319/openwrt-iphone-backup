@@ -3,7 +3,8 @@
 import * as fs from 'fs';
 
 const ROOT = fs.realpath(fs.dirname(sourcepath()) + '/..');
-const TMP = fs.mkdtemp('/tmp/ibackup-test-XXXXXX');
+const TMP = '/tmp/ibackup-test-' + time() + '-' + fs.readlink('/proc/self');   // fs.mkdtemp is missing in older ucode
+fs.mkdir(TMP, 0700);
 const W = TMP + '/world', HOME = TMP + '/home', RUN = TMP + '/run', DIR = TMP + '/backups';
 const A = '00008130-001A2B3C4D5E6F70', B = '00008110-000A1B2C3D4E5F60', OLD = '0123456789abcdef0123456789abcdef01234567';
 let failed = 0, passed = 0;

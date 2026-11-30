@@ -10,6 +10,10 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        openwrt: ['24.10.8', '25.12.6']   # opkg and apk generations
     steps:
       - uses: actions/checkout@v4
       - name: Shell and JSON syntax
@@ -22,8 +26,11 @@ jobs:
       # ucode is OpenWrt's scripting language: run the tests where it lives
       - name: Tests on an OpenWrt root filesystem
         run: |
-          docker run --rm -v "$PWD:/src" openwrt/rootfs:x86-64-24.10.0 sh -c '
+          docker run --rm -v "$PWD:/src" openwrt/rootfs:x86-64-${{ matrix.openwrt }} sh -c '
             set -e
             mkdir -p /var/lock /var/run /tmp
-            ucode -e "import * as fs from \"fs\"; import * as uloop from \"uloop\";" 2>/dev/null || { opkg update >/dev/null && opkg install ucode-mod-fs ucode-mod-uloop >/dev/null; }
+            if ! ucode -e "import * as fs from \"fs\"; import * as uloop from \"uloop\";" 2>/dev/null; then
+              if command -v apk >/dev/null; then apk update >/dev/null && apk add ucode-mod-fs ucode-mod-uloop >/dev/null
+              else opkg update >/dev/null && opkg install ucode-mod-fs ucode-mod-uloop >/dev/null; fi
+            fi
             cp -r /src /tmp/work && cd /tmp/work && ucode tests/test.uc'

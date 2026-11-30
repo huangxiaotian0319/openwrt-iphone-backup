@@ -55,7 +55,7 @@ chmod 755 /etc/init.d/iphone-backup
 pidof usbmuxd >/dev/null || /etc/init.d/usbmuxd start
 # keep settings and pairings across firmware upgrades
 if [ -d /lib/upgrade/keep.d ]; then
-  printf '%s\n' "$HOME_DIR/config.json" "$HOME_DIR/history.jsonl" "$HOME_DIR/lockdown/" > /lib/upgrade/keep.d/iphone-backup
+  printf '%s\n' "$HOME_DIR/config.json" "$HOME_DIR/history.jsonl" /etc/lockdown/ > /lib/upgrade/keep.d/iphone-backup
 fi
 if [ "$LUCI" = 1 ]; then
   [ -d /usr/share/luci/menu.d ] || die 'LuCI is not installed here; rerun with --no-luci'

@@ -51,7 +51,7 @@ sh install.sh --dir /mnt/你的硬盘/iphone-backup
 ```
 
 装完后重新登录 LuCI，在“服务 → iPhone 备份”。重复运行 `install.sh` 就是更新，设置、配对记录、历史和备份都会保留。
-卸载：`sh uninstall.sh`（加 `--purge` 连设置和配对记录一起删；硬盘上的备份永远不会被动）。
+卸载：`sh uninstall.sh`（加 `--purge` 连设置和历史一起删；硬盘上的备份和配对记录不会被动）。
 
 ## 第一次使用
 
@@ -131,14 +131,15 @@ ibackup log                            # 当前或上一次任务的完整输出
 |---|---|
 | `/opt/iphone-backup/ibackup` | 程序（`/usr/bin/ibackup` 是指向它的链接） |
 | `/opt/iphone-backup/config.json`、`history.jsonl` | 设置、历史记录 |
-| `/opt/iphone-backup/lockdown/` | 配对记录（`/var/lib/lockdown` 链接到这里；相当于设备的访问凭据，仅 root 可读） |
+| `/etc/lockdown/` | usbmuxd 的配对记录（相当于设备的访问凭据）；`/var/lib/lockdown` 链接到这里 |
 | `<备份目录>/<设备标识>/` | 备份本身，每台设备一份 |
 | `<备份目录>/.ibackup/` | 每份备份的统计信息和最近 10 次任务的日志 |
 | `/tmp/iphone-backup/` | 运行中的任务状态（内存，重启即清空） |
 
 ## 验证情况与已知限制
 
-- **到发布时为止，还没有用真实设备完整跑过备份。** 已验证的部分：命令行的全部逻辑（49 项测试，用模拟的
+- **还没有用真实设备完整跑完一次备份。** 真实设备（iPhone 16 Pro Max，iOS 27.3）上已验证：配对、设备信息、
+  拔掉数据线后经 netmuxd 在 Wi-Fi 下被发现、备份握手直到设备提示输入锁屏密码。其余已验证的部分：命令行的全部逻辑（49 项测试，用模拟的
   libimobiledevice 工具，按真实工具的输出格式编写）；LuCI 页面在真实路由器上经 rpcd 调用命令行的整条链路
   （同样接模拟工具）；真实路由器上的安装、配对记录持久化和真实工具的调用（没有设备连接时）。
   真实设备上的提示文字和错误信息可能与模拟的不完全一致，欢迎提 issue。

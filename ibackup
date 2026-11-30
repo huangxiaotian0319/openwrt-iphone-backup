@@ -17,12 +17,13 @@
 import * as fs from 'fs';
 import * as uloop from 'uloop';
 
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 const HOME = getenv('IBACKUP_HOME') || '/opt/iphone-backup';
 const RUN = getenv('IBACKUP_RUN') || '/tmp/iphone-backup';
 const SELF = getenv('IBACKUP_SELF') || sourcepath();
 const NET_ADDR = getenv('IBACKUP_NETMUXD') || '127.0.0.1:27015';
-const LOCKDOWN = getenv('IBACKUP_LOCKDOWN') || '/var/lib/lockdown';
+// OpenWrt's usbmuxd keeps pairing records in /etc/lockdown; upstream builds use /var/lib/lockdown
+const LOCKDOWN = getenv('IBACKUP_LOCKDOWN') || (fs.stat('/etc/lockdown')?.type == 'directory' ? '/etc/lockdown' : '/var/lib/lockdown');
 const UDID = /^([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9a-f]{40})$/;
 const TOOLS = [ 'idevice_id', 'ideviceinfo', 'idevicepair', 'idevicebackup2' ];
 const DEFAULTS = { dir: '', auto: false, hour: 3, minute: 30, min_interval_hours: 20, bark_url: '',
@@ -204,11 +205,11 @@ function storage(cfg) {
 function setup() {
 	let missing = filter(TOOLS, t => !have(t));
 	let net = sh('pidof netmuxd').code == 0;
-	let link = fs.readlink(LOCKDOWN);
+	let real = fs.realpath(LOCKDOWN);
 	return { tools: !length(missing), missing: missing, usbmuxd: sh('pidof usbmuxd').code == 0,
 	         netmuxd: net, netmuxd_installed: fs.access(HOME + '/netmuxd', 'x') == true,
-	         // /var is RAM on OpenWrt: without the link the pairing is forgotten on every reboot
-	         lockdown_persistent: link != null && index(link, '/tmp') != 0 && index(link, '/var') != 0 };
+	         // /var is RAM on OpenWrt: records kept there are forgotten on every reboot
+	         lockdown_persistent: real != null && index(real, '/tmp/') != 0 && index(real, '/var/') != 0 };
 }
 
 // ---------- devices ----------
@@ -393,7 +394,9 @@ function job_view(job) {
 	}
 	if (job.kind != 'backup')
 		view.phase = '等待设备确认', view.hint = '请在设备上输入锁屏密码确认';
-	else if (tail.percent == null && match(tail.last, /Requesting backup|Starting backup|Negotiated|Started|Backup directory|^$/))
+	else if (match(tail.last, /Waiting for passcode/))
+		view.phase = '等待输入密码', view.hint = '设备正在等你输入锁屏密码。输入后请保持连接（数据线不要拔），备份才会开始传输';
+	else if (tail.percent == null && match(tail.last, /Requesting backup|Starting backup|Negotiated|Started|Backup directory|Full backup mode|Incremental backup mode|Backup will be|^$/))
 		view.phase = '等待设备开始', view.hint = '如果设备上弹出了密码输入框，请解锁并输入锁屏密码，备份才会开始';
 	else if (match(tail.last, /Moving|Removing|Sending/))
 		view.phase = '整理文件';
@@ -428,6 +431,10 @@ function failure_reason(log) {
 			verdict = line;
 	}
 	found = found ?? verdict;
+	if (match(text, /protocol version exchange/))
+		return '设备拒绝开始备份（上一次备份刚被中断时常见）：等一两分钟再试，仍不行就重启设备';
+	if (match(text, /Waiting for passcode/))
+		return '在等待输入锁屏密码时连接断开了，或没有及时输入：重新开始，输入密码后保持连接';
 	if (match(text, /Error Code 208|[Pp]assword protected|passcode/))
 		return '设备没有确认：需要在设备上解锁并输入锁屏密码';
 	if (match(text, /No device found/))

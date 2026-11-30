@@ -8,7 +8,9 @@ iPhone / iPad backups to an OpenWrt router with libimobiledevice; LuCI page. Use
 - `luci/`: `menu.json`, `acl.json`, `iphone-backup.js` (LuCI JS view; it only runs `ibackup` through `fs.exec`).
   rpcd refuses `fs.exec` with an environment for LuCI sessions: the backup password is handed over in
   `/tmp/iphone-backup/password` (written with `fs.write`, removed by `ibackup` when read).
-- `files/iphone-backup.init`: links `/var/lib/lockdown` (RAM on OpenWrt) to flash before usbmuxd starts; runs
+- `files/iphone-backup.init`: OpenWrt's usbmuxd keeps pairing records in `/etc/lockdown` (found on a real router;
+  upstream uses `/var/lib/lockdown`, which is RAM here and is linked to `/etc/lockdown`); netmuxd must be given
+  that directory. Runs
   netmuxd when installed. `install.sh` / `uninstall.sh` run on the router (BusyBox sh).
 - Tests: `ucode tests/test.uc` on OpenWrt (the development router, or the rootfs container used in CI).
   `tests/fake/` are stand-ins for the libimobiledevice tools driven by a world directory (`$IBACKUP_FAKE`).

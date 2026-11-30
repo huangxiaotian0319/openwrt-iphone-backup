@@ -1,6 +1,6 @@
 #!/bin/sh
 # Remove iPhone backup from the router. Backups on the disk are never touched.
-#   sh uninstall.sh [--purge]     --purge also removes settings, history and the pairing records
+#   sh uninstall.sh [--purge]     --purge also removes settings and history
 set -eu
 HOME_DIR=/opt/iphone-backup
 PURGE=0
@@ -21,7 +21,7 @@ rm -f "$HOME_DIR/ibackup" "$HOME_DIR/netmuxd"
 if [ "$PURGE" = 1 ]; then
   [ ! -L /var/lib/lockdown ] || rm -f /var/lib/lockdown
   rm -rf "$HOME_DIR"
-  echo 'Removed the program, settings, history and pairing records. Backups were left in place.'
+  echo 'Removed the program, settings and history. Backups and the pairing records of usbmuxd (/etc/lockdown) were left in place.'
 else
-  echo "Removed the program. Settings and pairing records stay in $HOME_DIR; backups were left in place."
+  echo "Removed the program. Settings stay in $HOME_DIR; backups and pairing records were left in place."
 fi

@@ -111,6 +111,12 @@ print('Backup:\n');
 r = cli([ 'backup', A ]);
 check(r.code == 1 && index(r.json.error, '空间可能不够') == 0 && fs.stat(DIR + '/' + A) == null, 'a first backup is refused when the device holds more than the disk has free');
 check(index(r.json.error, '93.1 GB') > 0, 'the space a device uses is taken from the free space it shows, not from TotalDataAvailable', r.json);
+// The client writes Info.plist before the device can refuse the first transfer.
+fs.mkdir(DIR + '/' + A, 0700);
+fs.writefile(DIR + '/' + A + '/Info.plist', '<plist><dict/></plist>');
+r = cli([ 'backup', A ]);
+check(r.code == 1 && index(r.json.error, '空间可能不够') == 0 && !fs.stat(W + '/calls'),
+      'an Info.plist left by an interrupted first attempt cannot bypass the space check');
 device(A, { NAME: 'Tom & Jerry’s iPhone', PRODUCT: 'iPhone16,1', IOS: '18.1.1', SERIAL: 'F2LXK0FAKE01', STATE: 'ready', ENCRYPT: 'false', BATTERY: '77', CAPACITY: '64000000000', AVAILABLE: '63900000000' });
 r = cli([ 'backup', A ], { FAKE_STEPS: '8', FAKE_DELAY: '1' });
 check(r.json.ok, 'backup starts in the background');
@@ -198,6 +204,8 @@ wait_idle(15);
 device(B, { NAME: '小明的 iPad', PRODUCT: 'iPad99,9', IOS: '18.2', SERIAL: 'DMPXFAKE0002', STATE: 'ready', ENCRYPT: 'false', BATTERY: '41', CAPACITY: '64000000000', AVAILABLE: '60000000000' });
 world('net', [ B, A ]);
 world('paired', [ A, B ]);
+fs.mkdir(DIR + '/' + B, 0700);
+fs.writefile(DIR + '/' + B + '/Info.plist', '<plist><dict/></plist>');
 check(length(status([ '--fresh' ]).devices) == 1, 'network devices are not looked for while netmuxd is not running');
 fs.writefile(W + '/netmuxd', '');
 s = status([ '--fresh' ]);
@@ -208,14 +216,17 @@ r = cli([ 'auto' ]);
 check(length(r.json.ran) == 0 && file(W + '/calls') == before, 'a leftover cron entry cannot run a disabled schedule');
 cli([ 'set', 'auto=true' ]);
 for (let free in [ '2000000', '512000' ]) {
-	cli([ 'auto' ], { FAKE_FREE_KB: free });
-	check(file(W + '/calls') == before, 'automatic backup respects available space (' + free + ' KiB)');
+	r = cli([ 'auto' ], { FAKE_FREE_KB: free });
+	check(r.json.skipped?.[0]?.udid == B && file(W + '/calls') == before, 'automatic backup respects available space (' + free + ' KiB)');
 }
 r = cli([ 'auto' ]);
 s = status();
 check(length(r.json.ran) == 1 && r.json.ran[0].udid == B && r.json.ran[0].via == 'network' && r.json.ran[0].result == 'success' && index(file(W + '/calls'), B + ' backup full=0 network=1') > 0 && length(s.backups) == 2,
       'the scheduled run backs up the device that is due (over Wi-Fi) and skips the one backed up recently');
 check(length(cli([ 'auto' ]).json.ran) == 0, 'a second scheduled run has nothing to do');
+check(cli([ 'backup', B ], { FAKE_FREE_KB: '2000000' }).json.ok && wait_idle(20),
+      'after a complete backup, an incremental run does not need room for a second full copy');
+check(cli([ 'backup', B, '--force' ], { FAKE_FREE_KB: '512000' }).code == 1, 'even --force respects the minimum free space');
 world('usb', []);
 check(cli([ 'backup', A ]).json.ok && wait_idle(20) && index(file(W + '/calls'), A + ' backup full=0 network=1') > 0, 'without the cable the same device is backed up over Wi-Fi', [ status().history[0], file(W + '/calls') ]);
 

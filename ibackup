@@ -638,7 +638,9 @@ function space_error(cfg, d, store, force) {
 		return '设备备份路径不是普通目录';
 	if (store.free_kb < 1048576)
 		return '备份目录所在磁盘剩余空间不足 1 GB';
-	if (!force && !fs.stat(path + '/Info.plist') && !fs.stat(path + '/Manifest.plist') && d.used_kb != null && store.free_kb < d.used_kb)
+	// Info.plist is written before the handshake, even if no data is transferred.
+	let has_manifest = fs.stat(path + '/Manifest.plist')?.size > 0;
+	if (!force && !has_manifest && d.used_kb != null && store.free_kb < d.used_kb)
 		return sprintf('空间可能不够：设备已用 %s，备份目录所在磁盘只剩 %s（应用本身不进备份，实际会小一些；确定要试可在命令行加 --force）', size_text(d.used_kb), size_text(store.free_kb));
 	return null;
 }

@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+root=/opt/iphone-backup
+service=/etc/init.d/iphone-backup
+chmod 700 "$root"
+# apk protects unowned files under /etc. Migrate only stock 0.1.0-0.1.2
+# scripts, and only if the proposed file matches this package's payload.
+expected_init=
+if [ -n "$expected_init" ] && [ -f "$service.apk-new" ]; then
+	old=$(sha256sum "$service")
+	new=$(sha256sum "$service.apk-new")
+	stock=0
+	case "${old%% *}" in
+		59f75ff3f312dc987ab37da8a13dbd0a71f26f80e4d36130b8fec1e5f4a5dc2b|\
+		8beb451b0df1d953e509ef30932ad93b2474afc559355deb1e1e636e8fc8591b) stock=1 ;;
+	esac
+	if [ "$stock" = 1 ] && [ "${new%% *}" = "$expected_init" ] && [ ! -L "$service" ] && [ ! -L "$service.apk-new" ]; then
+		saved=$(mktemp "$root/iphone-backup.init.previous.XXXXXX")
+		cp -p "$service" "$saved"
+		cmp -s "$saved" "$service"
+		mv "$service.apk-new" "$service"
+	else
+		echo "Local init script preserved; review $service.apk-new" >&2
+	fi
+fi
+"$root/ibackup" version >/dev/null
+# Re-register the schedule after a reinstall, without reading phones or changing settings.
+"$root/ibackup" schedule >/dev/null
+if ! "$service" enabled >/dev/null 2>&1; then
+	"$service" enable
+	"$service" start
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || :
+elif [ "${IBACKUP_RESTART_NETMUXD:-0}" = 1 ]; then
+	"$service" restart
+elif [ ! -L /var/lib/lockdown ] || { [ -x "$root/netmuxd" ] && ! pidof netmuxd >/dev/null; }; then
+	"$service" start
+fi
+if ! pidof usbmuxd >/dev/null; then
+	/etc/init.d/usbmuxd enable
+	/etc/init.d/usbmuxd start
+fi
+echo 'iPhone backup installed. LuCI: Services -> iPhone backup.'

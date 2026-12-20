@@ -15,10 +15,10 @@ jobs:
       matrix:
         openwrt: ['24.10.8', '25.12.6']   # opkg and apk generations
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Shell and JSON syntax
         run: |
-          for f in install.sh uninstall.sh files/iphone-backup.init tests/fake/*; do sh -n "$f"; done
+          for f in install.sh uninstall.sh files/iphone-backup.init tests/fake/* tests/package.sh packaging/*; do sh -n "$f"; done
           for f in luci/menu.json luci/acl.json; do python3 -m json.tool "$f" > /dev/null; done
       - name: LuCI view parses
         run: |
@@ -33,4 +33,15 @@ jobs:
               if command -v apk >/dev/null; then apk update >/dev/null && apk add ucode-mod-fs ucode-mod-uloop >/dev/null
               else opkg update >/dev/null && opkg install ucode-mod-fs ucode-mod-uloop >/dev/null; fi
             fi
-            cp -r /src /tmp/work && cd /tmp/work && ucode tests/test.uc'
+            cp -r /src /tmp/work && cd /tmp/work && ucode tests/test.uc && sh tests/package.sh'
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check both package formats
+        run: |
+          sh packaging/build.sh ipk
+          python3 tests/check-ipk.py dist/*.ipk
+          docker run --rm --network none -v "$PWD:/w" -w /w alpine:3.23 sh packaging/build.sh apk

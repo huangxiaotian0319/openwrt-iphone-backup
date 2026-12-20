@@ -1,0 +1,32 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and check OpenWrt packages
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sh packaging/build.sh ipk "$v"
+          docker run --rm --network none -v "$PWD:/w" -w /w alpine:3.23 sh packaging/build.sh apk "$v"
+          python3 tests/check-ipk.py "dist/luci-app-iphone-backup_${v}_all.ipk"
+          cd dist
+          sha256sum "luci-app-iphone-backup-${v}.apk" "luci-app-iphone-backup_${v}_all.ipk" > SHA256SUMS
+      - name: Publish the application (not the optional netmuxd binaries)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          notes=$(awk -v v="$v" '$0=="## " v {f=1;next} /^## /{f=0} f' CHANGELOG.md)
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            "dist/luci-app-iphone-backup-${v}.apk" "dist/luci-app-iphone-backup_${v}_all.ipk" dist/SHA256SUMS \
+            --title "iPhone Backup $v" --notes "$notes"

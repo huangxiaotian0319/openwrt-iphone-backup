@@ -9,25 +9,37 @@ STOP=10
 USE_PROCD=1
 HOME_DIR=/opt/iphone-backup
 STORE=/etc/lockdown
+VOLATILE=/var/lib/lockdown
+
+migrate_records() {
+	local dir="$1" file dest tmp saved
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+	for file in "$dir"/*.plist; do
+		[ -f "$file" ] || continue
+		dest="$STORE/${file##*/}"
+		# Prefer records usbmuxd already has. Keep the originals even on a conflict.
+		[ ! -e "$dest" ] || continue
+		tmp=$(mktemp "$STORE/.copy.XXXXXX") || return 1
+		cp -p "$file" "$tmp" && cmp -s "$file" "$tmp" && mv "$tmp" "$dest" || {
+			rm -f "$tmp"
+			return 1
+		}
+	done
+	saved=$(mktemp -d "$dir.previous.XXXXXX") || return 1
+	mv "$dir" "$saved/records"
+}
 
 persist() {
-	mkdir -p "$STORE" /var/lib
-	chmod 700 "$STORE"
-	if [ -d /var/lib/lockdown ] && [ ! -L /var/lib/lockdown ]; then
-		# records made before this script ran
-		cp -p /var/lib/lockdown/* "$STORE/" 2>/dev/null
-		rm -rf /var/lib/lockdown
-	fi
-	# installations before 0.1.1 kept the records under $HOME_DIR
-	if [ -d "$HOME_DIR/lockdown" ]; then
-		cp -p "$HOME_DIR/lockdown"/* "$STORE/" 2>/dev/null
-		rm -rf "$HOME_DIR/lockdown"
-	fi
-	[ "$(readlink /var/lib/lockdown 2>/dev/null)" = "$STORE" ] || ln -sfn "$STORE" /var/lib/lockdown
+	# Leave the permissions of an existing store under usbmuxd's control.
+	(umask 077; mkdir -p "$STORE") || return 1
+	mkdir -p "${VOLATILE%/*}" || return 1
+	migrate_records "$VOLATILE" || return 1
+	migrate_records "$HOME_DIR/lockdown" || return 1
+	[ "$(readlink "$VOLATILE" 2>/dev/null)" = "$STORE" ] || ln -sfn "$STORE" "$VOLATILE"
 }
 
 start_service() {
-	persist
+	persist || return 1
 	[ -x "$HOME_DIR/netmuxd" ] || return 0
 	procd_open_instance netmuxd
 	# network devices only, on 127.0.0.1:27015; devices on a cable stay with usbmuxd

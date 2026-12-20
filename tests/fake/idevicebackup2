@@ -18,6 +18,10 @@ echo "$udid $command ${switch:-full=$full} network=$network pw=${BACKUP_PASSWORD
 trap 'echo; echo "Abort signal received. Aborting..."; echo "Backup Failed (Error Code -1)."; exit 1' INT TERM
 bar() { printf '\r[%-50s] %3d%% Finished\n' "$(printf '%*s' "$(($1 / 2))" '' | tr ' ' '=')" "$1"; }
 if [ "$command" = encryption ]; then
+  # The actual client treats *any* argument after on/off as the password,
+  # overriding BACKUP_PASSWORD. Do not record the argument itself.
+  [ -z "$dir" ] || { echo 'Unexpected positional password'; exit 2; }
+  [ -n "${BACKUP_PASSWORD:-}" ] || { echo 'Missing backup password'; exit 2; }
   echo 'Started "com.apple.mobilebackup2" service on port 49152.'
   [ "$mode" = fail ] && { echo 'Could not enable backup encryption (Error Code 207).'; exit 1; }
   [ "$switch" = on ] && value=true || value=false
@@ -80,7 +84,8 @@ while [ "$i" -le "$steps" ]; do
 done
 echo "Sending '$udid/Status.plist' (189 Bytes)"
 echo 'Moving 3 files'
-cp "$fixtures/status-finished.plist" "$target/Status.plist"
+[ "$mode" = unfinished ] || cp "$fixtures/status-finished.plist" "$target/Status.plist"
 bar 100
 echo "Received $steps files from device."
 echo 'Backup Successful.'
+if [ "$mode" = late-failure ]; then exit 1; fi

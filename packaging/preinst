@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+if pidof idevicebackup2 >/dev/null 2>&1; then
+	echo 'A device operation is running. Retry installation when it finishes.' >&2
+	exit 1
+fi
+if [ -e /tmp/iphone-backup/activity.lock ]; then
+	ucode -e 'import * as fs from "fs"; let f = fs.open("/tmp/iphone-backup/activity.lock", "r"); exit(f?.lock("xn") ? 0 : 1);' || {
+		echo 'iPhone backup is busy. Retry installation later.' >&2
+		exit 1
+	}
+fi

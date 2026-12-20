@@ -1,2 +1,8 @@
 .DS_Store
 *.tgz
+/dist/
+/config.json
+/history.jsonl
+/site/
+/lockdown/
+/netmuxd

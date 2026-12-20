@@ -98,6 +98,7 @@ return view.extend({
 					if (!first.value) { note.textContent = '请输入密码'; return; }
 					if (on && first.value !== second.value) { note.textContent = '两次输入的密码不一致'; return; }
 					const password = first.value;
+					first.value = second.value = '';
 					ui.hideModal();
 					fs.write(PASSWORD_FILE, password + '\n', 384).then(function() {
 						return self.run([ 'encryption', device.udid, on ? 'on' : 'off' ]);
@@ -157,7 +158,8 @@ return view.extend({
 				actions.push(button('完整备份', null, function() {
 					self.confirm('完整备份', '重新从设备传输全部文件，而不是只传有变化的部分。耗时与第一次备份相当。', '开始', false, function() { self.run([ 'backup', d.udid, '--full' ]); });
 				}));
-				actions.push(button(d.encrypt ? '关闭加密' : '开启加密', null, function() { self.encryptionDialog(d); }));
+				if (d.encrypt != null)
+					actions.push(button(d.encrypt ? '关闭加密' : '开启加密', null, function() { self.encryptionDialog(d); }));
 				actions.push(button('取消配对', null, function() {
 					self.confirm('取消配对', '路由器将忘记与“' + (d.name || d.udid) + '”的配对，已有的备份不受影响。再次备份前需要重新点“信任”。', '取消配对', true, function() { self.run([ 'unpair', d.udid ]); });
 				}));
@@ -189,6 +191,10 @@ return view.extend({
 	renderBackups: function(s) {
 		const self = this, rows = (s.backups || []).map(function(b) {
 			const state = b.complete === true ? badge('完整', '#16a34a') : b.complete === false ? badge('未完成', '#dc2626') : badge('未知', '#6b7280');
+			const remove = button('删除', 'negative', function() {
+				self.confirm('删除备份', '删除“' + (b.name || b.udid) + '”的备份（' + fmtSize(b.size_kb) + '）？删除后无法恢复。', '删除', true, function() { self.run([ 'delete', b.udid, '--yes' ]); });
+			});
+			remove.disabled = !!s.job;
 			return E('tr', { 'class': 'tr' }, [
 				cell('设备', [ E('strong', {}, b.name || '未知设备'), E('br'), E('small', {}, [ b.model || '', b.ios ? ' · iOS ' + b.ios : '', b.serial ? ' · 序列号 ' + b.serial : '' ].join('')) ]),
 				cell('上次备份', [ fmtTime(b.last), E('br'), E('small', {}, fmtAgo(b.last)) ]),
@@ -198,9 +204,7 @@ return view.extend({
 				cell('加密', b.encrypted == null ? '—' : b.encrypted ? '是' : '否'),
 				cell('状态', [ state, b.complete === false ? E('small', {}, [ E('br'), '上次没有传完，再备份一次即可接着传' ]) : '' ]),
 				cell('位置', E('small', { 'style': 'word-break:break-all' }, b.path)),
-				cell('操作', button('删除', 'negative', function() {
-					self.confirm('删除备份', '删除“' + (b.name || b.udid) + '”的备份（' + fmtSize(b.size_kb) + '）？删除后无法恢复。', '删除', true, function() { self.run([ 'delete', b.udid, '--yes' ]); });
-				}))
+				cell('操作', remove)
 			]);
 		});
 		return E('div', { 'class': 'cbi-section' }, [
@@ -244,6 +248,9 @@ return view.extend({
 		auto.checked = !!c.auto;
 		const start = E('input', { 'id': 'ib-notify', 'type': 'checkbox' });
 		start.checked = c.notify_start !== false;
+		const clearBark = E('input', { 'type': 'checkbox' });
+		const bark = field('ib-bark', '', { 'type': 'password', 'autocomplete': 'new-password', 'style': 'width:26em;max-width:100%',
+			'placeholder': c.bark_configured ? '已配置，留空保留原地址' : 'https://api.day.app/你的Key' });
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, '设置'),
 			row('备份目录', field('ib-dir', c.dir, { 'style': 'width:26em;max-width:100%', 'placeholder': '/mnt/硬盘/iphone-backup' }), '放在挂载的硬盘上。一台 iPhone 的备份通常有几十到上百 GB。'),
@@ -252,12 +259,17 @@ return view.extend({
 				'到点时备份所有已配对、连着数据线或在同一 Wi-Fi 下的设备。iOS 可能要求在设备上输入锁屏密码后备份才开始；没人确认时，这次备份会超时放弃。'),
 			row('两次备份至少间隔', [ field('ib-interval', c.min_interval_hours, { 'type': 'number', 'min': 1, 'max': 720, 'style': 'width:6em' }), ' 小时' ], '自动备份跳过在这段时间内已经成功备份过的设备。'),
 			row('没有进展时放弃', [ field('ib-stall', c.stall_minutes, { 'type': 'number', 'min': 5, 'max': 240, 'style': 'width:6em' }), ' 分钟' ], '设备离开或一直没有在设备上确认时，等这么久后停止任务。'),
-			row('Bark 通知地址', field('ib-bark', c.bark_url, { 'style': 'width:26em;max-width:100%', 'placeholder': 'https://api.day.app/你的Key' }), '备份完成或失败时推送到手机。留空则不推送。'),
+				row('Bark 通知地址', c.bark_configured ? [ bark, ' ', clearBark, ' 清除已保存的地址' ] : bark, '备份完成或失败时推送到手机。已有地址不会在页面上回显。'),
 			row('备份开始时也通知', start, '提醒你到设备上输入锁屏密码。'),
 			E('div', { 'class': 'cbi-page-actions' }, button('保存设置', 'apply', function() {
 				const get = function(id) { return document.getElementById(id); };
 				const args = [ 'set', 'auto=' + get('ib-auto').checked, 'notify_start=' + get('ib-notify').checked, 'hour=' + get('ib-hour').value, 'minute=' + get('ib-minute').value,
-					'min_interval_hours=' + get('ib-interval').value, 'stall_minutes=' + get('ib-stall').value, 'bark_url=' + get('ib-bark').value.trim() ];
+						'min_interval_hours=' + get('ib-interval').value, 'stall_minutes=' + get('ib-stall').value ];
+					if (clearBark.checked && bark.value.trim()) {
+						self.note('请先取消勾选清除地址，或留空新地址。', 'error');
+						return;
+					}
+					if (clearBark.checked || bark.value.trim()) args.push('bark_url=' + bark.value.trim());
 				if (get('ib-dir').value.trim()) args.push('dir=' + get('ib-dir').value.trim());
 				self.run(args, true).then(function(r) {
 					if (r && r.ok) {
@@ -288,9 +300,9 @@ return view.extend({
 	},
 
 	refresh: function() {
-		const self = this;
+		const self = this, seq = this.refreshSeq = (this.refreshSeq || 0) + 1;
 		return L.resolveDefault(fs.exec(BIN, [ 'status' ]), null).then(function(res) {
-			if (res) self.paint(parse(res));
+			if (seq === self.refreshSeq) self.paint(res ? parse(res) : { ok: false, error: '无法读取状态，请检查连接' });
 		});
 	},
 

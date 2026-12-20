@@ -1,6 +1,8 @@
 #!/bin/sh
 W=${IBACKUP_FAKE:?}
 case "${1:-}" in
-  -l) cat "$W/crontab" 2>/dev/null || { echo 'no crontab for root'; exit 1; };;
-  *) cp "$1" "$W/crontab";;
+  -l) [ ! -f "$W/cron-read-error" ] || { echo 'Permission denied' >&2; exit 1; }
+      cat "$W/crontab" 2>/dev/null || { echo 'no crontab for root'; exit 1; };;
+  *) [ ! -f "$W/cron-write-error" ] || exit 1
+     cp "$1" "$W/crontab";;
 esac

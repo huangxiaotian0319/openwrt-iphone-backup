@@ -17,10 +17,10 @@
 import * as fs from 'fs';
 import * as uloop from 'uloop';
 
-const VERSION = '0.1.2';
+const VERSION = '0.2.0';
 const HOME = getenv('IBACKUP_HOME') || '/opt/iphone-backup';
 const RUN = getenv('IBACKUP_RUN') || '/tmp/iphone-backup';
-const SELF = getenv('IBACKUP_SELF') || sourcepath();
+const SELF = getenv('IBACKUP_SELF') || fs.realpath(sourcepath());
 const NET_ADDR = getenv('IBACKUP_NETMUXD') || '127.0.0.1:27015';
 // OpenWrt's usbmuxd keeps pairing records in /etc/lockdown; upstream builds use /var/lib/lockdown
 const LOCKDOWN = getenv('IBACKUP_LOCKDOWN') || (fs.stat('/etc/lockdown')?.type == 'directory' ? '/etc/lockdown' : '/var/lib/lockdown');
@@ -70,14 +70,16 @@ function read_json(path, fallback) {
 	try { let v = json(text); return v ?? fallback; } catch (e) { return fallback; }
 }
 
-function write_json(path, value) {
-	let tmp = path + '.tmp';
-	if (fs.writefile(tmp, sprintf('%J\n', value)) == null)
+function write_atomic(path, text) {
+	let tmp = path + '.tmp-' + PID;
+	if (fs.writefile(tmp, text) != length(text) || !fs.chmod(tmp, 0600) || !fs.rename(tmp, path)) {
+		fs.unlink(tmp);
 		return false;
-	fs.chmod(tmp, 0600);
-	return fs.rename(tmp, path) != null;
+	}
+	return true;
 }
 
+function write_json(path, value) { return write_atomic(path, sprintf('%J\n', value)); }
 function out(value) { print(sprintf('%J\n', value)); }
 function fail(message, extra) { out({ ok: false, error: message, ...(extra ?? {}) }); exit(1); }
 function lines(text) { return filter(map(split(text ?? '', /[\r\n]+/), l => trim(l)), l => length(l) > 0); }
@@ -85,9 +87,23 @@ function is_dir(path) { return fs.stat(path)?.type == 'directory'; }
 function alive(pid) { return pid > 0 && fs.stat('/proc/' + pid) != null; }
 function have(tool) { return sh('command -v ' + tool).code == 0; }
 
+function saved_settings() {
+	let path = HOME + '/config.json';
+	let data = fs.stat(path) ? read_json(path, null) : {};
+	if (type(data) != 'object')
+		fail('设置文件无法读取，已保留原文件');
+	return data;
+}
+
 function config() {
-	let c = { ...DEFAULTS, ...(read_json(HOME + '/config.json', {})) };
+	let c = { ...DEFAULTS, ...saved_settings() };
 	c.dir = rtrim(c.dir ?? '', '/');
+	return c;
+}
+
+function public_config(cfg) {
+	let c = { ...cfg, bark_configured: !!cfg.bark_url };
+	delete c.bark_url;
 	return c;
 }
 
@@ -188,16 +204,33 @@ function bplist(data) {
 }
 
 // ---------- environment ----------
+function missing_mount(dir) {
+	if (index(dir, '/mnt/') != 0)
+		return false;
+	let parent = dir;
+	while (parent != '/' && !is_dir(parent))
+		parent = fs.dirname(parent);
+	let dev = fs.stat(parent)?.dev;
+	for (let path in [ '/', '/tmp' ]) {
+		let other = fs.stat(path)?.dev;
+		if (dev?.major == other?.major && dev?.minor == other?.minor)
+			return true;
+	}
+	return false;
+}
+
 function storage(cfg) {
 	if (!cfg.dir)
 		return { dir: '', ok: false, error: '还没有设置备份目录' };
 	if (!is_dir(cfg.dir))
 		return { dir: cfg.dir, ok: false, error: '备份目录不存在：' + cfg.dir };
-	let fields = split(trim(pop(lines(sh('df -k ' + shq(cfg.dir)).out)) ?? ''), /\s+/);
-	if (length(fields) < 6)
+	if (missing_mount(cfg.dir))
+		return { dir: cfg.dir, ok: false, error: '硬盘没有挂载，已停止向路由器自身的存储写入备份' };
+	let df = sh('df -Pk ' + shq(cfg.dir)), fields = split(trim(pop(lines(df.out)) ?? ''), /\s+/);
+	if (df.code != 0 || length(fields) < 6 || !match(fields[1], /^\d+$/) || !match(fields[3], /^\d+$/))
 		return { dir: cfg.dir, ok: false, error: '无法读取备份目录所在磁盘的空间' };
 	// A directory on the router's own flash or in RAM is a mistake: backups are tens of gigabytes.
-	let mount = fields[5], small = (+fields[1]) < 8 * 1048576;
+	let mount = join(' ', slice(fields, 5)), small = (+fields[1]) < 8 * 1048576;
 	return { dir: cfg.dir, ok: true, total_kb: +fields[1], used_kb: +fields[2], free_kb: +fields[3], mount: mount,
 	         warning: small ? '备份目录所在分区只有 ' + sprintf('%.1f', fields[1] / 1048576.0) + ' GB，放不下整机备份；请选挂载的硬盘' : null };
 }
@@ -302,37 +335,49 @@ function devices(fresh) {
 // ---------- backups on disk ----------
 function meta_path(cfg, udid) { return cfg.dir + '/.ibackup/' + udid + '.json'; }
 
+function snapshot(path) {
+	let raw = fs.readfile(path + '/Status.plist');
+	if (!raw)
+		return null;
+	let parsed = bplist(raw);
+	if (parsed)
+		return parsed;
+	let state = xml_value(raw, 'SnapshotState');
+	return state ? { SnapshotState: state, Date: xml_value(raw, 'Date'), IsFullBackup: xml_value(raw, 'IsFullBackup') } : null;
+}
+
 function backups(cfg) {
 	let result = [];
-	if (!cfg.dir || !is_dir(cfg.dir))
+	if (!cfg.dir || !is_dir(cfg.dir) || missing_mount(cfg.dir))
 		return result;
 	for (let name in sort(fs.lsdir(cfg.dir) ?? [])) {
 		let path = cfg.dir + '/' + name;
-		if (!match(name, UDID) || !is_dir(path))
+		if (!match(name, UDID) || fs.lstat(path)?.type != 'directory')
 			continue;
-		let info = fs.readfile(path + '/Info.plist'), status = bplist(fs.readfile(path + '/Status.plist'));
+		let info = fs.readfile(path + '/Info.plist'), status = snapshot(path);
 		let manifest = fs.stat(path + '/Manifest.plist');
 		if (info == null && !manifest)
 			continue;
 		// Manifest.plist lists every app and can be megabytes: read it only when it changed
-		let meta = read_json(meta_path(cfg, name), {});
-		if (manifest && meta.manifest_mtime != manifest.mtime) {
-			let m = bplist(fs.readfile(path + '/Manifest.plist')) ?? {};
-			meta.manifest_mtime = manifest.mtime, meta.encrypted = m.IsEncrypted ?? null;
-			meta.name = m.Lockdown?.DeviceName ?? meta.name, meta.ios = m.Lockdown?.ProductVersion ?? meta.ios;
-			meta.product = m.Lockdown?.ProductType ?? meta.product;
-			fs.mkdir(cfg.dir + '/.ibackup', 0700);
-			write_json(meta_path(cfg, name), meta);
+		// Polling only writes a separate RAM cache, never the worker's completion record.
+		let meta = read_json(meta_path(cfg, name), {}), cache = RUN + '/manifest-' + name + '.json';
+		let details = manifest ? read_json(cache, {}) : {};
+		if (manifest && (details.path != path || details.mtime != manifest.mtime || details.size != manifest.size || details.inode != manifest.inode)) {
+			let raw = fs.readfile(path + '/Manifest.plist'), m = bplist(raw) ?? { IsEncrypted: xml_value(raw, 'IsEncrypted') };
+			details = { path: path, mtime: manifest.mtime, size: manifest.size, inode: manifest.inode, encrypted: m.IsEncrypted,
+			            name: m.Lockdown?.DeviceName, ios: m.Lockdown?.ProductVersion, product: m.Lockdown?.ProductType };
+			if (details.encrypted != null)
+				write_json(cache, details);
 		}
-		let product = xml_value(info, 'Product Type') ?? meta.product ?? null;
+		let product = xml_value(info, 'Product Type') ?? details.product ?? meta.product ?? null;
 		push(result, {
-			udid: name, path: path, name: xml_value(info, 'Device Name') ?? meta.name ?? null, product: product,
-			model: MODELS[product] ?? product, ios: xml_value(info, 'Product Version') ?? meta.ios ?? null,
+			udid: name, path: path, name: xml_value(info, 'Device Name') ?? details.name ?? meta.name ?? null, product: product,
+			model: MODELS[product] ?? product, ios: xml_value(info, 'Product Version') ?? details.ios ?? meta.ios ?? null,
 			serial: mask(xml_value(info, 'Serial Number')),
 			// Status.plist says whether the device finished the snapshot; Info.plist is written when a backup starts
 			complete: status ? status.SnapshotState == 'finished' : null,
 			last: status?.Date ?? xml_value(info, 'Last Backup Date') ?? manifest?.mtime ?? null,
-			full: status?.IsFullBackup ?? null, encrypted: meta.encrypted ?? null,
+			full: status?.IsFullBackup ?? null, encrypted: details.encrypted ?? null,
 			size_kb: meta.size_kb ?? null, sized_at: meta.sized_at ?? null, last_success: meta.last_success ?? null
 		});
 	}
@@ -340,7 +385,10 @@ function backups(cfg) {
 }
 
 function measure(cfg, udid) {
-	let kb = +(split(trim(sh('du -sk ' + shq(cfg.dir + '/' + udid)).out), /\s+/)[0]);
+	let result = sh('du -sk ' + shq(cfg.dir + '/' + udid)), m = match(result.out, /^(\d+)\s/);
+	if (result.code != 0 || !m)
+		return null;
+	let kb = +m[1];
 	let meta = read_json(meta_path(cfg, udid), {});
 	meta.size_kb = kb, meta.sized_at = time();
 	fs.mkdir(cfg.dir + '/.ibackup', 0700);
@@ -353,7 +401,17 @@ function job_file() { return RUN + '/job.json'; }
 
 function current_job() {
 	let job = read_json(job_file(), null);
-	return job && alive(job.runner) ? job : null;
+	if (!job || !alive(job.runner) || (job.runner_inode && fs.stat('/proc/' + job.runner)?.inode != job.runner_inode))
+		return null;
+	return job;
+}
+
+// Hold one kernel lock for the whole operation, including discovery and gaps
+// between scheduled devices. The kernel releases it if the worker crashes.
+let operation;
+function reserve() {
+	operation = fs.open(RUN + '/activity.lock', 'ae', 0600);
+	return operation?.lock('xn') && !current_job();
 }
 
 // What the tool printed last: progress bars are redrawn with carriage returns, keep only the newest.
@@ -448,33 +506,35 @@ function failure_reason(log) {
 }
 
 // Runs one job to its end in this process. Returns the history entry.
-function run_job(cfg, device, kind, full) {
+function run_job(cfg, device, kind, full, reply) {
 	let udid = device.udid, m = mux(device.via), stamp = time();
 	fs.mkdir(RUN, 0700);
 	fs.mkdir(cfg.dir + '/.ibackup', 0700);
 	fs.mkdir(cfg.dir + '/.ibackup/logs', 0700);
-	let log = RUN + '/job.log', pidfile = RUN + '/job.pid';
+	let log = RUN + '/job.log';
 	fs.unlink(RUN + '/cancel');
 	fs.writefile(log, '');
-	fs.writefile(RUN + '/started', '' + stamp);
 	let job = { kind: kind, udid: udid, name: device.name, via: device.via, full: !!full, started: stamp, runner: PID, log: log,
-	            used_start_kb: used_kb(cfg), samples: [] };
-	write_json(job_file(), job);
+	            runner_inode: fs.stat('/proc/' + PID)?.inode, used_start_kb: used_kb(cfg), samples: [] };
+	if (!write_json(job_file(), job) || (reply && !write_json(reply, { ok: true }))) {
+		fs.unlink(job_file());
+		if (reply)
+			write_json(reply, { ok: false, error: '无法保存任务状态' });
+		exit(1);
+	}
+	// For encryption, the argument after on/off is a password, NOT a directory.
+	// Omit it so idevicebackup2 uses only BACKUP_PASSWORD.
 	let command = kind == 'backup' ? 'backup' + (full ? ' --full' : '') + ' ' + shq(cfg.dir)
-	            : 'encryption ' + (kind == 'encrypt-on' ? 'on' : 'off') + ' ' + shq(cfg.dir);
+	            : 'encryption ' + (kind == 'encrypt-on' ? 'on' : 'off');
 	if (kind == 'backup' && cfg.notify_start)
 		bark(cfg, '开始备份 ' + (device.name ?? udid), '如果设备上弹出密码输入框，请输入锁屏密码，备份才会开始。');
 	let env = { ...(type(getenv()) == 'object' ? getenv() : { PATH: getenv('PATH') ?? '/usr/sbin:/usr/bin:/sbin:/bin' }), ...m.env };
-	// The backup password reaches the tool in its environment only: never on a command line, never in a log.
-	// The LuCI page cannot set environment variables, it leaves the password in a file that is removed here.
-	if (kind != 'backup' && !length(env.BACKUP_PASSWORD ?? '')) {
-		env.BACKUP_PASSWORD = rtrim(fs.readfile(RUN + '/password') ?? '', '\r\n');
-		fs.unlink(RUN + '/password');
-	}
-	let state = { code: null, stalled: false, last_size: -1, last_change: time() };
-	let child = uloop.process('/bin/sh', [ '-c', 'echo $$ > ' + shq(pidfile) + '; exec idevicebackup2 -u ' + udid + m.flag + ' ' + command + ' > ' + shq(log) + ' 2>&1' ], env,
+	if (kind == 'backup')
+		delete env.BACKUP_PASSWORD;
+	let state = { code: null, stalled: false, stopping: false, last_size: -1, last_change: time() };
+	let child = uloop.process('/bin/sh', [ '-c', 'test ! -f ' + shq(RUN + '/cancel') + ' && exec idevicebackup2 -u ' + udid + m.flag + ' ' + command + ' > ' + shq(log) + ' 2>&1' ], env,
 		(code) => { state.code = code; uloop.end(); });
-	let tick;
+	let tick, timer;
 	tick = () => {
 		let size = fs.stat(log)?.size ?? 0, used = used_kb(cfg), now = time();
 		if (size != state.last_size || used != job.samples[length(job.samples) - 1]?.[1])
@@ -483,22 +543,31 @@ function run_job(cfg, device, kind, full) {
 		job.samples = slice(job.samples, -13);   // about a minute
 		write_json(job_file(), job);
 		// nothing printed and nothing written for a long time: the device is gone or nobody confirmed
-		if (now - state.last_change > (+getenv('IBACKUP_STALL_SECONDS') || cfg.stall_minutes * 60) && !state.stalled) {
-			state.stalled = true;
-			system([ 'kill', '-TERM', '' + child.pid() ]);
+		let cancel = fs.stat(RUN + '/cancel') != null;
+		if (!state.stopping && (cancel || now - state.last_change > (+getenv('IBACKUP_STALL_SECONDS') || cfg.stall_minutes * 60))) {
+			state.stopping = true;
+			state.stalled = !cancel;
+			system([ 'kill', cancel ? '-INT' : '-TERM', '' + child.pid() ]);
 		}
-		uloop.timer(5000, tick);
+		timer = uloop.timer(5000, tick);
 	};
-	uloop.timer(2000, tick);
-	uloop.run();
+	if (child) {
+		timer = uloop.timer(2000, tick);
+		uloop.run();
+		timer.cancel();   // the next device in an automatic run reuses this event loop
+	}
 	let text = fs.readfile(log) ?? '', cancelled = fs.stat(RUN + '/cancel') != null;
-	let good = kind == 'backup' ? index(text, 'Backup Successful') >= 0 : (state.code == 0 && match(text, /successfully/) != null);
+	let finished = kind == 'backup' && snapshot(cfg.dir + '/' + udid)?.SnapshotState == 'finished';
+	let good = !cancelled && !state.stalled && state.code === 0 &&
+		(kind == 'backup' ? finished && index(text, 'Backup Successful.') >= 0 : match(text, /successfully/) != null);
 	let entry = { time: stamp, kind: kind, udid: udid, name: device.name, via: device.via, full: !!full, seconds: time() - stamp,
 	              result: good ? 'success' : cancelled ? 'cancelled' : state.stalled ? 'stalled' : 'failed', error: null, written_kb: null, size_kb: null };
 	if (!good)
 		entry.error = cancelled ? '已手动取消' : state.stalled ? sprintf('%d 分钟没有任何进展，已停止（设备离开了，或没有在设备上确认）', cfg.stall_minutes) : failure_reason(log);
 	if (kind == 'backup') {
 		entry.written_kb = max(0, used_kb(cfg) - job.used_start_kb);
+		if (!good && !cancelled && !state.stalled && !finished && index(text, 'Backup Successful.') >= 0)
+			entry.error = '工具报告成功，但未找到已完成的备份快照，请检查硬盘后重试';
 		if (good) {
 			entry.size_kb = measure(cfg, udid);
 			let meta = read_json(meta_path(cfg, udid), {});
@@ -509,17 +578,17 @@ function run_job(cfg, device, kind, full) {
 	// keep the log with the backups, newest ten per device
 	let logs = cfg.dir + '/.ibackup/logs';
 	fs.writefile(sprintf('%s/%s-%d.log', logs, udid, stamp), text);
-	let old = sort(filter(fs.lsdir(logs) ?? [], n => index(n, udid + '-') == 0));
+	let old = sort(filter(fs.lsdir(logs) ?? [], n => index(n, udid + '-') == 0 && match(substr(n, length(udid) + 1), /^\d+\.log$/)));
 	for (let name in slice(old, 0, max(0, length(old) - KEEP_LOGS)))
 		fs.unlink(logs + '/' + name);
 	fs.writefile(RUN + '/last.log', text);
 	let history = slice(filter(split(fs.readfile(HOME + '/history.jsonl') ?? '', '\n'), length), -(KEEP_HISTORY - 1));
 	push(history, sprintf('%J', entry));
-	fs.writefile(HOME + '/history.jsonl', join('\n', history) + '\n');
+	write_atomic(HOME + '/history.jsonl', join('\n', history) + '\n');
 	fs.unlink(job_file());
-	fs.unlink(pidfile);
 	fs.unlink(RUN + '/cancel');
 	fs.unlink(RUN + '/device-' + udid + '.json');
+	fs.unlink(RUN + '/manifest-' + udid + '.json');
 	let label = { 'backup': '备份', 'encrypt-on': '开启备份加密', 'encrypt-off': '关闭备份加密' }[kind];
 	if (good && kind == 'backup')
 		bark(cfg, label + '完成 ' + (device.name ?? udid), sprintf('用时 %s，本次写入 %s，备份共 %s。', duration_text(entry.seconds), size_text(entry.written_kb), size_text(entry.size_kb)));
@@ -560,22 +629,85 @@ function ready_for_job(cfg) {
 	return store;
 }
 
-// Start `ibackup <args>` detached from the caller (LuCI's request ends, the job goes on).
-function detach(args) {
-	fs.mkdir(RUN, 0700);
-	fs.unlink(RUN + '/started');
-	let quoted = join(' ', map(args, shq));
-	system('start-stop-daemon -S -b -x ' + shq(SELF) + ' -- ' + quoted + ' >/dev/null 2>&1');
+function space_error(cfg, d, store, force) {
+	if (!store.ok)
+		return store.error;
+	let path = cfg.dir + '/' + d.udid;
+	let target = fs.lstat(path);
+	if (target && target.type != 'directory')
+		return '设备备份路径不是普通目录';
+	if (store.free_kb < 1048576)
+		return '备份目录所在磁盘剩余空间不足 1 GB';
+	if (!force && !fs.stat(path + '/Info.plist') && !fs.stat(path + '/Manifest.plist') && d.used_kb != null && store.free_kb < d.used_kb)
+		return sprintf('空间可能不够：设备已用 %s，备份目录所在磁盘只剩 %s（应用本身不进备份，实际会小一些；确定要试可在命令行加 --force）', size_text(d.used_kb), size_text(store.free_kb));
+	return null;
 }
 
-// The worker leaves a mark when it begins; a short job may be over before anyone looks at it.
-function wait_for_job() {
+function detach(args, password) {
+	let cmd = 'exec start-stop-daemon -S -b -x ' + shq(SELF) + ' -- ' + join(' ', map(args, shq)) + ' >/dev/null 2>&1';
+	if (!password)
+		return system(cmd) == 0;
+	// A shell assignment would expose the password in the shell's argument list.
+	let env = getenv(), result = null;
+	env.BACKUP_PASSWORD = password;
+	uloop.init();
+	let launcher = uloop.process('/bin/sh', [ '-c', cmd ], env, (code) => { result = code; uloop.end(); });
+	if (!launcher)
+		return false;
+	uloop.run();
+	return result === 0;
+}
+
+// The worker claims the lock and acknowledges its own request only. A quick
+// transfer or a separate size calculation must not acknowledge another caller.
+function launch(cfg, device, kind, full, force, password) {
+	let token = PID + '-' + time(), path = RUN + '/launch-' + token;
+	let request = { device: device, kind: kind, full: full, force: force, dir: cfg.dir };
+	if (!write_json(path, request) || !detach([ 'run', token ], password)) {
+		fs.unlink(path);
+		fail('任务没有启动');
+	}
 	for (let i = 0; i < 60; i++) {
-		if (fs.stat(RUN + '/started') != null)
-			return true;
+		let reply = read_json(path, null);
+		if (reply?.ok != null) {
+			fs.unlink(path);
+			if (!reply.ok)
+				fail(reply.error);
+			out({ ok: true, message: kind == 'backup' ? '备份已开始' : '已发送到设备，请在设备上输入锁屏密码确认' });
+			return;
+		}
 		sleep(100);
 	}
-	return false;
+	fs.unlink(path);
+	fail('任务启动超时，请刷新状态确认');
+}
+
+function read_cron() {
+	let r = sh('crontab -l');
+	if (r.code == 0)
+		return r.out;
+	if (r.code == 1 && match(trim(r.out), /^(no crontab for \S+|crontab: .*No such file or directory)$/i))
+		return '';
+	return null;
+}
+
+function sync_schedule(cfg) {
+	let old = read_cron();
+	if (old == null)
+		return '无法读取定时任务，未修改设置';
+	let lines = old ? split(old, '\n') : [];
+	if (length(lines) && lines[length(lines) - 1] == '')
+		pop(lines);
+	let kept = filter(lines, l => !match(l, /\/ibackup auto .*# iphone-backup\s*$/));
+	if (cfg.auto)
+		push(kept, sprintf('%d %d * * * %s auto >/dev/null 2>&1 # iphone-backup', cfg.minute, cfg.hour, SELF));
+	let text = length(kept) ? join('\n', kept) + '\n' : '';
+	if (text == old)
+		return null;
+	let tmp = RUN + '/crontab.new';
+	let ok = write_atomic(tmp, text) && sh('crontab ' + shq(tmp)).code == 0 && read_cron() == text;
+	fs.unlink(tmp);
+	return ok ? null : '定时任务未能写入或校验，设置未保存';
 }
 
 const commands = {
@@ -588,7 +720,7 @@ const commands = {
 			let b = filter(listed, b => b.udid == d.udid)[0];
 			d.last_success = b?.last_success ?? null, d.has_backup = b != null;
 		}
-		out({ ok: true, version: VERSION, time: time(), setup: setup(), config: cfg, storage: storage(cfg), devices: connected,
+		out({ ok: true, version: VERSION, time: time(), setup: setup(), config: public_config(cfg), storage: storage(cfg), devices: connected,
 		      paired: paired, job: job ? job_view(job) : null, backups: listed, history: history(20) });
 	},
 
@@ -614,64 +746,77 @@ const commands = {
 		let udid = need_udid(args[0]), cfg = config(), store = ready_for_job(cfg), d = find_device(udid);
 		if (d.state != 'ready')
 			fail(d.hint);
-		let existing = is_dir(cfg.dir + '/' + udid);
-		// a first backup needs about as much room as the device uses
-		if (!existing && d.used_kb != null && store.free_kb < d.used_kb && index(args, '--force') < 0)
-			fail(sprintf('空间可能不够：设备已用 %s，备份目录所在磁盘只剩 %s（应用本身不进备份，实际会小一些；确定要试可在命令行加 --force）', size_text(d.used_kb), size_text(store.free_kb)));
-		if (store.free_kb < 1048576)
-			fail('备份目录所在磁盘剩余空间不足 1 GB');
-		detach([ 'run', 'backup', udid, index(args, '--full') >= 0 ? '--full' : '--incremental' ]);
-		out(wait_for_job() ? { ok: true, message: '备份已开始' } : { ok: false, error: '任务没有启动，见 ' + RUN + '/last.log' });
+		let force = index(args, '--force') >= 0, error = space_error(cfg, d, store, force);
+		if (error)
+			fail(error);
+		launch(cfg, d, 'backup', index(args, '--full') >= 0, force);
 	},
 
 	encryption: (args) => {
+		let file = RUN + '/password', password = getenv('BACKUP_PASSWORD') || rtrim(fs.readfile(file) ?? '', '\r\n');
+		fs.unlink(file);
 		let udid = need_udid(args[0]), on = args[1] == 'on', cfg = config();
 		if (args[1] != 'on' && args[1] != 'off')
 			fail('用法：ibackup encryption <udid> on|off，密码放在环境变量 BACKUP_PASSWORD 里');
-		let refuse = (message) => { fs.unlink(RUN + '/password'); fail(message); };
-		if (!length(getenv('BACKUP_PASSWORD') ?? '') && !length(trim(fs.readfile(RUN + '/password') ?? '')))
-			refuse('需要备份密码（环境变量 BACKUP_PASSWORD）');
-		if (!setup().tools || !storage(cfg).ok || current_job())
-			refuse(current_job() ? '已有任务在运行，请等它结束或先取消' : '工具或备份目录不可用');
-		let d = filter(devices(true), d => d.udid == udid)[0];
-		if (!d || d.state != 'ready')
-			refuse(d ? d.hint : '设备没有连接');
-		detach([ 'run', on ? 'encrypt-on' : 'encrypt-off', udid ]);
-		out(wait_for_job() ? { ok: true, message: '已发送到设备，请在设备上输入锁屏密码确认' } : { ok: false, error: '任务没有启动' });
+		if (!length(password))
+			fail('需要备份密码（环境变量 BACKUP_PASSWORD）');
+		ready_for_job(cfg);
+		let d = find_device(udid);
+		if (d.state != 'ready')
+			fail(d.hint);
+		launch(cfg, d, on ? 'encrypt-on' : 'encrypt-off', false, false, password);
 	},
 
 	// internal: the detached worker
 	run: (args) => {
-		let kind = args[0], udid = need_udid(args[1]), cfg = config();
-		if (index([ 'backup', 'encrypt-on', 'encrypt-off' ], kind) < 0 || current_job() || !storage(cfg).ok)
+		if (!match(args[0] ?? '', /^\d+-\d+$/))
 			exit(1);
-		let d = filter(devices(true), d => d.udid == udid)[0];
-		if (!d || d.state != 'ready')
+		let path = RUN + '/launch-' + args[0], request = read_json(path, null);
+		if (request?.device?.state != 'ready' || !match(request.device.udid, UDID) ||
+		    index([ 'backup', 'encrypt-on', 'encrypt-off' ], request.kind) < 0)
+			exit(1);
+		let reject = (error) => { write_json(path, { ok: false, error: error }); exit(1); };
+		if (!reserve())
+			reject('已有任务在运行，请等它结束或先取消');
+		let cfg = config(), store = storage(cfg);
+		if (!store.ok || cfg.dir != request.dir)
+			reject('备份目录已更改或不可用');
+		if (request.kind == 'backup') {
+			let error = space_error(cfg, request.device, store, request.force);
+			if (error)
+				reject(error);
+		}
+		else if (!getenv('BACKUP_PASSWORD'))
+			reject('没有收到备份密码');
+		if (!fs.stat(path))
 			exit(1);
 		uloop.init();
-		let entry = run_job(cfg, d, kind, args[2] == '--full');
+		let entry = run_job(cfg, request.device, request.kind, request.full, path);
 		exit(entry.result == 'success' ? 0 : 1);
 	},
 
 	cancel: () => {
-		let job = current_job(), pid = +(fs.readfile(RUN + '/job.pid') ?? 0);
-		if (!job)
+		if (!current_job())
 			fail('没有正在运行的任务');
-		fs.writefile(RUN + '/cancel', '1');
-		// idevicebackup2 finishes the file it is writing on SIGINT; what was received stays and is reused next time
-		if (alive(pid))
-			system([ 'kill', '-INT', '' + pid ]);
+		// Only the worker may signal its live child. A PID file can be stale.
+		if (fs.writefile(RUN + '/cancel', '1') == null)
+			fail('无法发送取消请求');
 		out({ ok: true, message: '正在停止；已经传完的文件会保留，下次从这里继续' });
 	},
 
 	size: (args) => {
 		let udid = need_udid(args[0]), cfg = config();
-		if (!is_dir(cfg.dir + '/' + udid))
+		if (!storage(cfg).ok || fs.lstat(cfg.dir + '/' + udid)?.type != 'directory')
 			fail('没有这台设备的备份');
-		if (index(args, '--now') >= 0)
-			out({ ok: true, size_kb: measure(cfg, udid) });
+		if (index(args, '--now') >= 0) {
+			let kb = measure(cfg, udid);
+			if (kb == null)
+				fail('无法统计备份大小');
+			out({ ok: true, size_kb: kb });
+		}
 		else {
-			detach([ 'size', udid, '--now' ]);
+			if (current_job() || !detach([ 'size', udid, '--now' ]))
+				fail('无法开始统计，请稍后再试');
 			out({ ok: true, message: '正在统计，大的备份需要一两分钟' });
 		}
 	},
@@ -683,27 +828,26 @@ const commands = {
 		if (job?.udid == udid)
 			fail('这台设备正在备份，先取消任务');
 		// only ever remove a directory that is a backup: named like a device, directly under the backup directory
-		if (!cfg.dir || !is_dir(path) || (fs.stat(path + '/Info.plist') == null && fs.stat(path + '/Manifest.plist') == null && fs.stat(path + '/Status.plist') == null))
+		if (!storage(cfg).ok || fs.lstat(path)?.type != 'directory' || (fs.stat(path + '/Info.plist') == null && fs.stat(path + '/Manifest.plist') == null && fs.stat(path + '/Status.plist') == null))
 			fail('没有这台设备的备份');
 		if (system([ 'rm', '-rf', '--', path ]) != 0)
 			fail('删除失败');
 		fs.unlink(meta_path(cfg, udid));
+		fs.unlink(RUN + '/manifest-' + udid + '.json');
 		out({ ok: true, message: '已删除备份' });
 	},
 
 	set: (args) => {
-		let cfg = read_json(HOME + '/config.json', {});
+		let previous = config(), cfg = saved_settings(), change_dir = false;
 		for (let pair in args) {
 			let i = index(pair, '='), key = substr(pair, 0, i), value = substr(pair, i + 1);
 			if (i < 1 || !exists(DEFAULTS, key))
 				fail('未知设置：' + pair);
 			if (key == 'dir') {
 				value = rtrim(value, '/');
-				if (!match(value, /^\/[A-Za-z0-9._\/ -]+$/) || index(value, '..') >= 0)
+				if (!match(value, /^\/[A-Za-z0-9._\/ -]+$/) || index(value, '..') >= 0 || fs.realpath(value) == '/')
 					fail('备份目录必须是绝对路径，只能包含字母、数字、空格和 . _ -');
-				if (!is_dir(value) && system([ 'mkdir', '-p', '--', value ]) != 0)
-					fail('无法创建目录：' + value);
-				fs.chmod(value, 0700);
+				change_dir = true;
 			}
 			else if (key == 'bark_url') {
 				if (length(value) && !match(value, /^https?:\/\/[A-Za-z0-9._:\/-]+$/))
@@ -722,38 +866,63 @@ const commands = {
 			}
 			cfg[key] = value;
 		}
+		if (change_dir && missing_mount(cfg.dir))
+			fail('硬盘没有挂载，请先挂载备份盘');
+		if (change_dir && !is_dir(cfg.dir) && system([ 'mkdir', '-p', '-m', '700', '--', cfg.dir ]) != 0)
+			fail('无法创建目录：' + cfg.dir);
 		fs.mkdir(HOME, 0700);
-		if (!write_json(HOME + '/config.json', cfg))
+		let pending = HOME + '/config.new';
+		if (!write_json(pending, cfg))
 			fail('无法写入设置');
-		// the schedule lives in root's crontab, one line marked with the name of this tool
-		let merged = { ...DEFAULTS, ...cfg };
-		let kept = filter(split(sh('crontab -l').out, '\n'), l => length(trim(l)) && index(l, '# iphone-backup') < 0 && index(l, 'no crontab for') < 0);
-		if (merged.auto)
-			push(kept, sprintf('%d %d * * * %s auto >/dev/null 2>&1 # iphone-backup', merged.minute, merged.hour, SELF));
-		let tmp = RUN + '/crontab.new';
-		fs.mkdir(RUN, 0700);
-		fs.writefile(tmp, join('\n', kept) + '\n');
-		let installed = sh('crontab ' + shq(tmp));
-		fs.unlink(tmp);
-		if (installed.code != 0)
-			fail('设置已保存，但定时任务没有更新：' + trim(installed.out));
-		out({ ok: true, config: config() });
+		let error = sync_schedule({ ...DEFAULTS, ...cfg });
+		if (error) {
+			fs.unlink(pending);
+			fail(error);
+		}
+		if (!fs.rename(pending, HOME + '/config.json')) {
+			fs.unlink(pending);
+			fail(sync_schedule(previous) || '无法保存设置');
+		}
+		out({ ok: true, config: public_config(config()) });
+	},
+
+	// Package upgrades and removals must never rewrite the user's settings.
+	schedule: (args) => {
+		let error = sync_schedule(args[0] == '--remove' ? { auto: false } : config());
+		if (error)
+			fail(error);
+		out({ ok: true });
 	},
 
 	auto: () => {
-		let cfg = config(), done = [];
-		if (!setup().tools || !storage(cfg).ok || current_job())
-			exit(0);
+		let done = [], skipped = [];
+		if (!reserve()) {
+			out({ ok: true, ran: done, busy: true });
+			return;
+		}
+		let cfg = config();
+		if (!cfg.auto || !setup().tools || !storage(cfg).ok) {
+			out({ ok: true, ran: done });
+			return;
+		}
 		uloop.init();
 		for (let d in devices(true)) {
 			if (d.state != 'ready')
 				continue;
 			let last = read_json(meta_path(cfg, d.udid), {}).last_success ?? 0;
-			if (time() - last < cfg.min_interval_hours * 3600)
+			if (last > 0 && time() >= last && time() - last < cfg.min_interval_hours * 3600 && snapshot(cfg.dir + '/' + d.udid)?.SnapshotState == 'finished')
 				continue;
-			push(done, run_job(cfg, d, 'backup', false));
+			let error = space_error(cfg, d, storage(cfg), false);
+			if (error) {
+				push(skipped, { udid: d.udid, error: error });
+				continue;
+			}
+			let entry = run_job(cfg, d, 'backup', false);
+			push(done, entry);
+			if (entry.result == 'cancelled')
+				break;
 		}
-		out({ ok: true, ran: done });
+		out({ ok: true, ran: done, skipped: skipped });
 	},
 
 	log: () => {
@@ -767,7 +936,9 @@ const commands = {
 fs.mkdir(RUN, 0700);
 let name = shift(ARGV) ?? 'status';
 if (!commands[name]) {
-	warn('usage: ibackup status|pair|unpair|backup|encryption|cancel|size|delete|set|auto|log|version\n');
+	warn('usage: ibackup status|pair|unpair|backup|encryption|cancel|size|delete|set|schedule|auto|log|version\n');
 	exit(2);
 }
+if ((index([ 'pair', 'unpair', 'delete', 'set', 'schedule' ], name) >= 0 || (name == 'size' && index(ARGV, '--now') >= 0)) && !reserve())
+	fail('已有任务在运行，请等它结束或先取消');
 commands[name](ARGV);

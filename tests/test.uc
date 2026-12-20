@@ -16,16 +16,19 @@ function check(ok, text, detail) {
 		print('       ', sprintf('%J', detail), '\n');
 }
 function shq(s) { return "'" + replace('' + s, /'/g, "'\\''") + "'"; }
-function cli(args, env) {
+function start(args, env) {
 	let prefix = sprintf('PATH=%s IBACKUP_HOME=%s IBACKUP_RUN=%s IBACKUP_FAKE=%s IBACKUP_LOCKDOWN=%s IBACKUP_SELF=%s ',
 		shq(ROOT + '/tests/fake:' + getenv('PATH')), shq(HOME), shq(RUN), shq(W), shq(TMP + '/lockdown'), shq(ROOT + '/ibackup'));
 	for (let k in env)
 		prefix += k + '=' + shq(env[k]) + ' ';
-	let p = fs.popen(prefix + shq(ROOT + '/ibackup') + ' ' + join(' ', map(args, shq)) + ' 2>&1', 'r');
+	return fs.popen(prefix + shq(ROOT + '/ibackup') + ' ' + join(' ', map(args, shq)) + ' 2>&1', 'r');
+}
+function finish(p) {
 	let text = p.read('all'), code = p.close(), value = null;
 	try { value = json(text); } catch (e) { }
 	return { code: code, text: text, json: value ?? {} };
 }
+function cli(args, env) { return finish(start(args, env)); }
 function device(udid, fields) {
 	let text = '';
 	for (let k in fields)
@@ -54,16 +57,33 @@ check(s.ok && s.setup.tools && s.setup.usbmuxd && !s.setup.netmuxd && !s.setup.l
 check(!s.storage.ok && length(s.devices) == 0 && length(s.backups) == 0 && s.job == null, 'no backup directory yet: nothing listed');
 check(cli([ 'set', 'dir=relative/path' ]).code == 1 && cli([ 'set', 'dir=/tmp/../etc' ]).code == 1 && cli([ 'set', 'hour=24' ]).code == 1 &&
       cli([ 'set', 'auto=yes' ]).code == 1 && cli([ 'set', 'nonsense=1' ]).code == 1 && cli([ 'set', 'bark_url=ftp://x' ]).code == 1, 'bad settings are refused');
-fs.writefile(W + '/crontab', '0 6 * * * /usr/bin/other-job\n');
+let other = '0 6 * * * /usr/bin/other-job\n# iphone-backup-notes\n';
+fs.writefile(W + '/crontab', other);
 let r = cli([ 'set', 'dir=' + DIR + '/', 'auto=true', 'hour=2', 'minute=15', 'bark_url=https://bark.example/KEY123456' ]);
 check(r.json.ok && r.json.config.dir == DIR && fs.stat(DIR)?.type == 'directory', 'backup directory is created and stored without the trailing slash');
-check(file(W + '/crontab') == '0 6 * * * /usr/bin/other-job\n15 2 * * * ' + ROOT + '/ibackup auto >/dev/null 2>&1 # iphone-backup\n', 'schedule added to the crontab, other lines kept');
+check(file(W + '/crontab') == other + '15 2 * * * ' + ROOT + '/ibackup auto >/dev/null 2>&1 # iphone-backup\n', 'schedule added to the crontab, other lines kept');
 cli([ 'set', 'hour=4' ]);
-check(length(match(file(W + '/crontab'), /iphone-backup/g)) == 1 && index(file(W + '/crontab'), '15 4 * * *') > 0, 'changing the time replaces the line');
+check(length(match(file(W + '/crontab'), /# iphone-backup\n/g)) == 1 && index(file(W + '/crontab'), '15 4 * * *') > 0, 'changing the time replaces the line');
 cli([ 'set', 'auto=false' ]);
-check(file(W + '/crontab') == '0 6 * * * /usr/bin/other-job\n', 'switching the schedule off removes only our line');
+check(file(W + '/crontab') == other, 'switching the schedule off removes only our line');
+for (let failure in [ 'cron-read-error', 'cron-write-error' ]) {
+	let original = file(HOME + '/config.json');
+	fs.writefile(W + '/' + failure, '');
+	r = cli([ 'set', 'auto=true' ]);
+	fs.unlink(W + '/' + failure);
+	check(r.code == 1 && file(W + '/crontab') == other && file(HOME + '/config.json') == original, failure + ': no schedule or setting is lost');
+	fs.writefile(W + '/crontab', other);
+	cli([ 'set', 'auto=false' ]);
+}
+fs.unlink(W + '/crontab');
+check(cli([ 'set', 'auto=true' ]).json.ok && index(file(W + '/crontab'), '15 4 * * *') == 0, 'first cron entry on a new router');
+cli([ 'set', 'auto=false' ]);
+fs.chmod(DIR, 0750);
+cli([ 'set', 'dir=' + DIR ]);
+check(fs.stat(DIR).mode == 0750 && cli([ 'set', 'dir=' + TMP + '/invalid', 'hour=80' ]).code == 1 && fs.stat(TMP + '/invalid') == null, 'settings never chmod an existing disk or create a directory on invalid input');
 s = status();
-check(s.storage.ok && s.storage.free_kb > 0 && s.config.bark_url == 'https://bark.example/KEY123456', 'storage reports free space');
+check(s.storage.ok && s.storage.free_kb > 0 && s.storage.mount == '/mnt/test disk', 'storage reports free space and a mount containing spaces');
+check(s.config.bark_configured && index(sprintf('%J', s), 'KEY123456') < 0, 'read-only status never discloses the notification URL');
 fs.symlink(TMP + '/persist', TMP + '/lockdown2');
 check(cli([ 'status' ], { IBACKUP_LOCKDOWN: TMP + '/lockdown2' }).json.setup.lockdown_persistent == false, 'a pairing store that links into /tmp is not persistent');
 
@@ -100,6 +120,7 @@ check(s.job && s.job.kind == 'backup' && s.job.udid == A && s.job.percent > 0 &&
       'status shows the running job with its progress (' + s.job?.percent + '%)');
 check(length(match(s.job.log, /% Finished/g)) == 1, 'redrawn progress bars are collapsed to the newest one');
 check(cli([ 'backup', A ]).code == 1 && cli([ 'delete', A, '--yes' ]).code == 1, 'a second job and deleting the backup in progress are refused');
+check(cli([ 'set', 'dir=' + TMP + '/new' ]).code == 1 && cli([ 'unpair', A ]).code == 1, 'a job also protects its backup path and device pairing');
 check(wait_idle(20), 'the job ends');
 s = status();
 let b = s.backups[0], h = s.history[0];
@@ -113,6 +134,14 @@ wait_idle(20);
 check(index(file(W + '/calls'), 'backup full=1') > 0 && status().history[0].full === true, '--full forces a full backup');
 
 print('Failures:\n');
+let success = status().backups[0].last_success;
+for (let mode in [ 'late-failure', 'unfinished' ]) {
+	fs.writefile(W + '/backup.mode', mode);
+	cli([ 'backup', A ]);
+	wait_idle(20);
+	s = status();
+	check(s.history[0].result == 'failed' && s.backups[0].last_success == success, mode + ': success text alone cannot confirm a usable backup');
+}
 fs.writefile(W + '/backup.mode', 'fail');
 cli([ 'backup', A ]);
 wait_idle(20);
@@ -162,6 +191,8 @@ check(r.json.ok && s.history[0].kind == 'encrypt-off' && s.history[0].result == 
       index(file(W + '/calls'), 'encryption off network=0 pw=set') > 0, 'a password left in the hand-over file is used once and the file is removed');
 fs.writefile(RUN + '/password', 'x\n');
 check(cli([ 'encryption', B, 'on' ]).code == 1 && fs.stat(RUN + '/password') == null, 'a refused request removes the hand-over file too');
+fs.writefile(RUN + '/password', 'unused\n');
+check(cli([ 'encryption', 'invalid', 'off' ]).code == 1 && fs.stat(RUN + '/password') == null, 'invalid requests do not leave a password for a later device');
 cli([ 'encryption', A, 'on' ], { BACKUP_PASSWORD: 'correct horse' });
 wait_idle(15);
 device(B, { NAME: '小明的 iPad', PRODUCT: 'iPad99,9', IOS: '18.2', SERIAL: 'DMPXFAKE0002', STATE: 'ready', ENCRYPT: 'false', BATTERY: '41', CAPACITY: '64000000000', AVAILABLE: '60000000000' });
@@ -172,6 +203,14 @@ fs.writefile(W + '/netmuxd', '');
 s = status([ '--fresh' ]);
 check(length(s.devices) == 2 && s.devices[0].udid == A && s.devices[0].via == 'usb' && s.devices[1].udid == B && s.devices[1].via == 'network' && s.devices[1].model == 'iPad99,9' && s.setup.netmuxd,
       'with netmuxd a device on Wi-Fi is listed; a device seen both ways is used by cable; unknown models keep their identifier');
+let before = file(W + '/calls');
+r = cli([ 'auto' ]);
+check(length(r.json.ran) == 0 && file(W + '/calls') == before, 'a leftover cron entry cannot run a disabled schedule');
+cli([ 'set', 'auto=true' ]);
+for (let free in [ '2000000', '512000' ]) {
+	cli([ 'auto' ], { FAKE_FREE_KB: free });
+	check(file(W + '/calls') == before, 'automatic backup respects available space (' + free + ' KiB)');
+}
 r = cli([ 'auto' ]);
 s = status();
 check(length(r.json.ran) == 1 && r.json.ran[0].udid == B && r.json.ran[0].via == 'network' && r.json.ran[0].result == 'success' && index(file(W + '/calls'), B + ' backup full=0 network=1') > 0 && length(s.backups) == 2,
@@ -179,6 +218,14 @@ check(length(r.json.ran) == 1 && r.json.ran[0].udid == B && r.json.ran[0].via ==
 check(length(cli([ 'auto' ]).json.ran) == 0, 'a second scheduled run has nothing to do');
 world('usb', []);
 check(cli([ 'backup', A ]).json.ok && wait_idle(20) && index(file(W + '/calls'), A + ' backup full=0 network=1') > 0, 'without the cable the same device is backed up over Wi-Fi', [ status().history[0], file(W + '/calls') ]);
+
+print('Concurrent launch:\n');
+let slow = { FAKE_STEPS: '3', FAKE_DELAY: '1' };
+before = file(W + '/calls');
+let p1 = start([ 'backup', A ], slow), p2 = start([ 'backup', B ], slow);
+let one = finish(p1), two = finish(p2);
+check(wait_idle(18) && !!one.json.ok != !!two.json.ok && length(match(substr(file(W + '/calls'), length(before)), / backup /g)) == 1,
+      'two simultaneous starts yield a single accepted worker and one transfer');
 
 print('Backups on disk:\n');
 fs.mkdir(DIR + '/' + OLD);

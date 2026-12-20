@@ -35,11 +35,28 @@
 ## 需要什么
 
 - OpenWrt 22.03 及以后或 iStoreOS，带 LuCI（页面和命令行都用系统自带的 ucode，不需要 Python、Lua 或 Docker）。
-- 软件包 `libimobiledevice-utils` 和 `usbmuxd`（安装脚本会自动装）。
+- 软件包 `libimobiledevice-utils` 和 `usbmuxd`（安装包会通过系统软件源安装依赖）。
 - 挂载在路由器上的硬盘。一台 iPhone 的备份通常有几十到上百 GB，不能放在路由器自身的闪存里。
 - 一根数据线：第一次配对必须用数据线，之后才可以走 Wi-Fi。
 
 ## 安装
+
+### 安装包（推荐）
+
+从 [应用 Release](https://github.com/huangxiaotian0319/openwrt-iphone-backup/releases/latest) 下载对应的文件，按同一页 `SHA256SUMS` 核对后传到路由器。**只选一种格式**。以下以 0.2.0 为例：
+
+| 路由器 | 命令 |
+|---|---|
+| iStoreOS 25.x、OpenWrt 25.12 等使用 apk 的系统 | `apk add --allow-untrusted /tmp/luci-app-iphone-backup-0.2.0.apk` |
+| OpenWrt 24.10 等使用 opkg 的系统 | `opkg install /tmp/luci-app-iphone-backup_0.2.0_all.ipk` |
+
+这是 OpenWrt 的软件包，不是手机应用。两个包都含命令行、LuCI 页面、启动脚本和系统升级保留清单。USB 备份工具由路由器软件源提供；可选的 [Wi-Fi 组件](#wi-fi-备份) 需要按 CPU 架构另选。
+
+等当前任务结束再升级。旧脚本版可以直接安装新版包，不需要先卸载。配置、历史、配对、备份和已有的 netmuxd 会保留。若自定义过启动脚本，安装后请检查 `/etc/init.d/iphone-backup.apk-new` 并手动合并。安装完成后重新登录 LuCI，在“服务 → iPhone 备份”设置硬盘目录。
+
+包管理器安装的版本请用 `apk del luci-app-iphone-backup` 或 `opkg remove luci-app-iphone-backup` 卸载。只撤销本程序的计划任务，不删除设置、配对、历史和硬盘备份。
+
+### 从源码安装
 
 在路由器上：
 
@@ -85,6 +102,8 @@ sh install.sh --netmuxd /tmp/netmuxd        # ARM64 路由器用 netmuxd-aarch64
 之后设备和路由器在同一个局域网时会出现在页面上，连接方式显示为 Wi-Fi。同时插着数据线时优先走数据线。
 
 ## 备份加密
+
+**从 0.1.x 升级注意**：旧版可能没有把输入的密码正确交给设备。如果曾用旧版开启备份加密，请先用可信工具确认已有备份的恢复凭据，不要急于覆盖唯一备份。升级本身不会改动设备的加密设置或已有备份。
 
 建议开启：加密的备份才包含健康数据、钥匙串（已保存的密码）和 Wi-Fi 密码，而且硬盘上的文件无法被直接读取。
 在页面上点“开启加密”，设两遍密码，再到设备上输入锁屏密码确认。
@@ -139,7 +158,7 @@ ibackup log                            # 当前或上一次任务的完整输出
 ## 验证情况与已知限制
 
 - **还没有用真实设备完整跑完一次备份。** 真实设备（iPhone 16 Pro Max，iOS 27.3）上已验证：配对、设备信息、
-  拔掉数据线后经 netmuxd 在 Wi-Fi 下被发现、备份握手直到设备提示输入锁屏密码。其余已验证的部分：命令行的全部逻辑（49 项测试，用模拟的
+  拔掉数据线后经 netmuxd 在 Wi-Fi 下被发现、备份握手直到设备提示输入锁屏密码。其余已验证的部分：命令行的主要逻辑（用模拟的
   libimobiledevice 工具，按真实工具的输出格式编写）；LuCI 页面在真实路由器上经 rpcd 调用命令行的整条链路
   （同样接模拟工具）；真实路由器上的安装、配对记录持久化和真实工具的调用（没有设备连接时）。
   真实设备上的提示文字和错误信息可能与模拟的不完全一致，欢迎提 issue。
@@ -168,7 +187,13 @@ ibackup log                            # 当前或上一次任务的完整输出
 
 ```sh
 ucode tests/test.uc      # 在 OpenWrt 上运行（或 OpenWrt rootfs 容器里，见 .github/workflows/ci.yml）
+sh tests/package.sh      # 在隔离环境中模拟迁移、升级、卸载及重新安装
+sh packaging/build.sh ipk
+python3 tests/check-ipk.py dist/*.ipk
+docker run --rm --network none -v "$PWD:/w" -w /w alpine:3.23 sh packaging/build.sh apk
 ```
+
+发行版使用 `vX.Y.Z` 标签，版本必须与 `ibackup` 和本项目的 `CHANGELOG.md` 一致。发行工作流会生成两个安装包和 `SHA256SUMS`，不会改动独立的 `netmuxd-v*` 版本。
 
 `tests/fake/` 是 libimobiledevice 工具的替身，由一个目录描述“世界”（连接了哪些设备、是否已信任、下一次备份
 成功还是失败）。测试用真实的 `ibackup` 命令跑完整流程，不需要设备。

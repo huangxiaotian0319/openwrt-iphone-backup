@@ -20,6 +20,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -z "$NETMUXD" ] || [ -f "$NETMUXD" ] || die "$NETMUXD does not exist"
+PKG=luci-app-iphone-backup
+managed=0
+if { command -v apk >/dev/null && apk info -e "$PKG" >/dev/null 2>&1; } ||
+   { command -v opkg >/dev/null && opkg status "$PKG" 2>/dev/null | grep -q '^Status: .* installed$'; }; then
+  managed=1
+  [ -n "$NETMUXD" ] || die 'already package-managed: upgrade with apk or opkg'
+fi
 
 command -v ucode >/dev/null || die 'ucode is not installed (it comes with LuCI on OpenWrt 22.03 and later)'
 ucode -e 'import * as fs from "fs"; import * as uloop from "uloop";' 2>/dev/null \
@@ -34,28 +41,31 @@ for tool in idevice_id ideviceinfo idevicepair idevicebackup2 start-stop-daemon;
   command -v "$tool" >/dev/null || die "$tool is missing"
 done
 
+sh "$SRC/packaging/preinst"
 mkdir -p "$HOME_DIR"
 chmod 700 "$HOME_DIR"
-cp "$SRC/ibackup" "$HOME_DIR/ibackup.new"
-chmod 755 "$HOME_DIR/ibackup.new"
-mv "$HOME_DIR/ibackup.new" "$HOME_DIR/ibackup"
-ln -sf "$HOME_DIR/ibackup" /usr/bin/ibackup
 if [ -n "$NETMUXD" ]; then
   # a binary for another C library or a newer CPU would fail here rather than at boot
   cp "$NETMUXD" "$HOME_DIR/netmuxd.new"
   chmod 755 "$HOME_DIR/netmuxd.new"
   "$HOME_DIR/netmuxd.new" --help >/dev/null 2>&1 || { rm -f "$HOME_DIR/netmuxd.new"; die 'this netmuxd binary does not run on this router (wrong C library or CPU)'; }
   mv "$HOME_DIR/netmuxd.new" "$HOME_DIR/netmuxd"
+  export IBACKUP_RESTART_NETMUXD=1
 fi
+if [ "$managed" = 1 ]; then
+  # Installing the optional binary must not replace files owned by apk/opkg.
+  /etc/init.d/iphone-backup restart
+  exit 0
+fi
+cp "$SRC/ibackup" "$HOME_DIR/ibackup.new"
+chmod 755 "$HOME_DIR/ibackup.new"
+mv "$HOME_DIR/ibackup.new" "$HOME_DIR/ibackup"
+ln -sf "$HOME_DIR/ibackup" /usr/bin/ibackup
 cp "$SRC/files/iphone-backup.init" /etc/init.d/iphone-backup
 chmod 755 /etc/init.d/iphone-backup
-/etc/init.d/iphone-backup enable
-/etc/init.d/iphone-backup restart 2>/dev/null || /etc/init.d/iphone-backup start
-/etc/init.d/usbmuxd enable 2>/dev/null || :
-pidof usbmuxd >/dev/null || /etc/init.d/usbmuxd start
 # keep settings and pairings across firmware upgrades
 if [ -d /lib/upgrade/keep.d ]; then
-  printf '%s\n' "$HOME_DIR/config.json" "$HOME_DIR/history.jsonl" /etc/lockdown/ > /lib/upgrade/keep.d/iphone-backup
+  cp "$SRC/files/iphone-backup.keep" /lib/upgrade/keep.d/iphone-backup
 fi
 if [ "$LUCI" = 1 ]; then
   [ -d /usr/share/luci/menu.d ] || die 'LuCI is not installed here; rerun with --no-luci'
@@ -63,15 +73,11 @@ if [ "$LUCI" = 1 ]; then
   cp "$SRC/luci/menu.json" /usr/share/luci/menu.d/luci-app-iphone-backup.json
   cp "$SRC/luci/acl.json" /usr/share/rpcd/acl.d/luci-app-iphone-backup.json
   cp "$SRC/luci/iphone-backup.js" /www/luci-static/resources/view/iphone-backup.js
-  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
-  /etc/init.d/rpcd reload >/dev/null 2>&1 || /etc/init.d/rpcd restart >/dev/null 2>&1 || :
 fi
+sh "$SRC/packaging/postinst"
 if [ -n "$DIR" ]; then
   "$HOME_DIR/ibackup" set "dir=$DIR" >/dev/null || die "could not use $DIR as the backup directory"
 fi
-# an enabled schedule points at the program: write the line again in case the path changed
-"$HOME_DIR/ibackup" set >/dev/null 2>&1 || :
-"$HOME_DIR/ibackup" status | grep -q '"ok": true' || die 'ibackup status failed'
-say "Installed ibackup $("$HOME_DIR/ibackup" version | sed 's/.*"version": "\([^"]*\)".*/\1/')."
+say "Installed ibackup $("$HOME_DIR/ibackup" version | sed 's/.*"version": *"\([^"]*\)".*/\1/')."
 [ "$LUCI" = 0 ] || say 'LuCI: 服务 → iPhone 备份 (log in again if the menu entry is missing).'
 say 'Next: plug the iPhone into a USB port of the router, unlock it and tap "Trust".'
